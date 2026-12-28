@@ -1,0 +1,156 @@
+# zwitness
+
+zwitness is a proxy that runs between a Zcash light wallet and a lightwalletd server.
+It checks the blocks the server sends against the Zcash peer-to-peer network, and
+passes on only those that match.
+
+> [!WARNING]
+> Experimental. zwitness has had no independent audit, so do not rely on it to protect
+> real funds.
+
+## Why it exists
+
+A light wallet does not download the full blockchain. It asks a lightwalletd server for
+**compact blocks**, a reduced form that holds just what a wallet needs to find its notes.
+Wallets do some checks of their own, for example that each block links to the one before
+it. They still depend on the server for much of what they see.
+
+zwitness reduces that dependence. It gets block headers and full blocks from Zcash peers,
+verifies the proof of work, and compares the server's compact blocks with them. If the
+server alters a block or makes one up, the comparison fails and the block is not passed
+on. The server itself needs no changes.
+
+## How it works
+
+```mermaid
+flowchart LR
+    W["Light wallet"]
+    Z["<b>zwitness</b><br/>on your machine"]
+    L["lightwalletd server"]
+    P["Zcash P2P peers"]
+    L -- "compact blocks" --> Z
+    P -- "headers, full blocks" --> Z
+    Z -- "checked blocks" --> W
+```
+
+1. **Headers.** Starting from a checkpoint in the source code, zwitness verifies every
+   header and follows the chain with the most work among those its peers offer.
+2. **Blocks.** Each compact block must agree with its header: the transaction list, and
+   the note commitments, which are the on-chain records of shielded funds. The other
+   fields a wallet reads are compared with the full block from a peer.
+3. **Mismatches.** A block that fails a check is not served.
+4. **Restarts.** Verified data can be kept on disk. It is checked again each time
+   zwitness starts.
+
+[SCOPE.txt](SCOPE.txt) describes the checks and lists which wallet requests are supported.
+
+## Who it is for
+
+- Technical users who want to run this verification on their own machine without running
+  a full node.
+- Developers who work on wallets or lightwalletd, or study how the two interact.
+
+The only wallet tested so far is `zcash-devtool`, a command-line wallet. Another wallet
+must at least let you choose the server address, but that alone does not make it
+compatible: zwitness does not support every lightwalletd call.
+
+## Quick start
+
+You need:
+
+- Linux x86_64, the only platform tested
+- Rust 1.97.1, installed with rustup
+- a C compiler and `protoc`, the Protocol Buffers compiler
+
+Build and run:
+
+```bash
+git clone https://github.com/erenyegit/zwitness
+cd zwitness
+cargo +1.97.1 build --release --locked -p zwitness-proxy
+./target/release/zwitness --data-dir ./zwitness-data
+```
+
+By default zwitness uses the server `https://zec.rocks:443` and listens on
+`127.0.0.1:9067`. The first start took about three minutes in one test. Until the first
+blocks are verified, wallet requests return `UNAVAILABLE`.
+
+Then, in another terminal, sync an existing `zcash-devtool` wallet through it:
+
+```bash
+zcash-devtool wallet -w WALLET_DIR sync -s 127.0.0.1:9067
+```
+
+The wallet's birthday, the height it starts scanning from, must be 3,543,405 or later.
+[USAGE.txt](USAGE.txt) covers the options, stopping, stored data and tests.
+
+## Scope and limits
+
+- **Not a full node.** zwitness does not independently validate all consensus rules,
+  including transaction authorization, value balance and double-spend rules.
+- **Mainnet only,** from NU7 activation (height 3,543,405) or NU8 activation (3,685,000).
+- **Missing or old data.** The proxy has no dedicated health or data-age warning. A server
+  can omit transactions from address queries or stop supplying new blocks. A wallet can
+  then miss a payment or display a stale or incorrect balance. An output reported as
+  unspent may already be spent.
+- **Peers.** It needs at least one connected peer that follows the real network.
+- **Privacy.** It does not add any. The server still sees transaction lookups, transparent
+  addresses and the transactions you send.
+- **Local use.** It has no request limits and is not ready to run as a public server.
+- **Not yet tested:** receiving and spending. Only syncing with an empty, view-only
+  account has been tested.
+
+See [SCOPE.txt](SCOPE.txt) and [LIMITS.txt](LIMITS.txt) for the full picture.
+
+## What it costs
+
+The extra checks take time, bandwidth and memory. This is one first sync of about 179,000
+blocks:
+
+| | With zwitness | Directly |
+|---|---:|---:|
+| zwitness preparation | 165 s | – |
+| Wallet sync | 219 s | 47 s |
+| Data received | 4.4 GB | 0.15 GB |
+
+zwitness used up to 1.9 GB of memory and stored 534 MB. The wallet can start syncing once
+the preparation is done, so the two times add up.
+
+This was a single run on 2026-12-27, before the project was renamed to zwitness. The two
+syncs ran one after the other, not under identical conditions, so read the numbers as an
+example and not as a benchmark. In the comparison that followed, the block records in both
+wallets were the same, and so were the note tree roots that were compared.
+[EVIDENCE.txt](EVIDENCE.txt) has the details and the test results.
+
+## Layout
+
+```mermaid
+flowchart TD
+    proxy["<b>zwitness-proxy</b><br/>the zwitness program"]
+    p2p["<b>zwitness-p2p</b><br/>connections to Zcash peers"]
+    core["<b>zwitness-core</b><br/>the checks<br/>(no network code)"]
+    proxy --> p2p
+    proxy --> core
+    p2p --> core
+```
+
+An arrow means "depends on". `tools/` holds scripts that compare two test wallets.
+
+## Documentation
+
+| File | Contents |
+|---|---|
+| [USAGE.txt](USAGE.txt) | build, run, stop and test |
+| [SCOPE.txt](SCOPE.txt) | what is checked, what is trusted, which calls work |
+| [LIMITS.txt](LIMITS.txt) | known limits and what has not been tested |
+| [EVIDENCE.txt](EVIDENCE.txt) | test results and measurements |
+| [PRIOR-WORK.txt](PRIOR-WORK.txt) | related projects and how this one differs |
+| [THIRD-PARTY.txt](THIRD-PARTY.txt) | third-party material and test data |
+| [MANIFEST.sha256](MANIFEST.sha256) | SHA-256 of every other file |
+
+## Licence
+
+zwitness is available under the [MIT licence](LICENSE). Third-party files and dependencies
+keep their own licences and notices, listed in [THIRD-PARTY.txt](THIRD-PARTY.txt).
+
+Developed with AI assistance.
