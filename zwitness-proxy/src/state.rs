@@ -1,0 +1,751 @@
+//! What the proxy has verified, shared between the syncer and the gRPC service.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use zwitness_core::chain::HeaderChain;
+use zwitness_core::compact::{ChainMetadata, CompactBlock};
+use zwitness_core::fullblock::{FullBlock, compare_compact, parse_full_block};
+use zwitness_core::history::TreeRoots;
+use zwitness_core::txwitness::block_witness;
+
+use crate::Config;
+use crate::peers::PeerPool;
+use crate::rpc::TreeState;
+
+/// The transaction digest witnesses of one block that passed the full-block check: height,
+/// block hash (protocol order), encoded witnesses (`zwitness_core::txwitness::encode_block`).
+pub type WitnessRecord = (u32, [u8; 32], Vec<u8>);
+
+/// One verified block and what the proxy derived from it.
+#[derive(Clone)]
+pub struct StoredBlock {
+    /// Shared: a full-block check holds the blocks it compares without copying them.
+    pub block: Arc<CompactBlock>,
+    pub txids: Vec<[u8; 32]>,
+    pub roots: TreeRoots,
+    /// Tree sizes after this block (Sapling, Orchard, Ironwood), computed by the proxy.
+    pub sizes: (u32, u32, u32),
+    /// Compared field by field with the P2P full block.
+    pub full_checked: bool,
+    /// Roots of the subtrees (Sapling, Orchard, Ironwood) this block completed, computed by
+    /// the proxy.
+    pub subtrees: [Vec<[u8; 32]>; 3],
+}
+
+#[derive(Default)]
+pub struct Verified {
+    /// First verified height (activation of the starting epoch).
+    pub start: u32,
+    /// Snapshot of the verified header chain.
+    pub chain: Option<Arc<HeaderChain>>,
+    /// Upstream `TreeState` at activation - 1, the starting point of the note trees. Trusted
+    /// only through the history check (a wrong one fails it).
+    pub start_tree: Option<TreeState>,
+    /// Blocks from activation, passed the transaction-list check and appended to the history.
+    pub blocks: Vec<StoredBlock>,
+    /// txid -> height, for stored blocks.
+    pub txid_index: HashMap<[u8; 32], u32>,
+    /// Transparent outpoints spent by stored blocks, with the heights of the blocks whose
+    /// compact `vin` spends them. Taken from compact `vin`, which only the full-block check
+    /// verifies: check that block before relying on an entry. All heights are kept: a block
+    /// whose `vin` was forged to claim an outpoint must not hide the block that really spends
+    /// it once the forged one is dropped.
+    pub spent: HashMap<([u8; 32], u32), Vec<u32>>,
+    /// Highest height whose block, and every block before it, is covered by a checked
+    /// `hashBlockCommitments`. Only blocks up to here are served.
+    pub checked_tip: Option<u32>,
+    /// Last problem seen, for logs and `Unavailable` answers.
+    pub last_error: Option<String>,
+    /// How often the history was restored from a mark after blocks were dropped (a reorg, a
+    /// failed check), and how often it had to be rebuilt from the start (for logs and tests).
+    pub history_restores: (u32, u32),
+    /// How often stored blocks were dropped because a commitment check failed (for logs and
+    /// tests).
+    pub commitment_rejections: u32,
+    /// How many times the starting tree state was dropped as wrong (with the blocks on it).
+    pub start_rejections: u32,
+    /// A stored block that failed the full-block check (height and the block as compared): the
+    /// syncer drops it and fetches it again.
+    pub bad_block: Option<(u32, CompactBlock)>,
+}
+
+impl Verified {
+    pub fn store_tip(&self) -> Option<u32> {
+        if self.blocks.is_empty() {
+            None
+        } else {
+            Some(self.start + self.blocks.len() as u32 - 1)
+        }
+    }
+
+    /// A stored block that may be served (covered by a checked commitment).
+    pub fn served(&self, h: u32) -> Option<&StoredBlock> {
+        let tip = self.checked_tip?;
+        if h < self.start || h > tip {
+            return None;
+        }
+        self.blocks.get((h - self.start) as usize)
+    }
+
+    pub fn push(&mut self, b: StoredBlock) {
+        let h = self.start + self.blocks.len() as u32;
+        for (tx, id) in b.block.vtx.iter().zip(&b.txids) {
+            self.txid_index.insert(*id, h);
+            for i in &tx.vin {
+                if let Ok(t) = <[u8; 32]>::try_from(i.prevout_txid.as_slice()) {
+                    self.spent.entry((t, i.prevout_index)).or_default().push(h);
+                }
+            }
+        }
+        self.blocks.push(b);
+    }
+
+    /// Drops stored blocks above `h` (all of them if `h < activation`).
+    pub fn truncate(&mut self, h: u32) {
+        let keep = (h + 1).saturating_sub(self.start) as usize;
+        if keep >= self.blocks.len() {
+            return;
+        }
+        let first = self.start + keep as u32;
+        for (k, b) in self.blocks.drain(keep..).enumerate() {
+            let bh = first + k as u32;
+            for (tx, id) in b.block.vtx.iter().zip(&b.txids) {
+                if self.txid_index.get(id) == Some(&bh) {
+                    self.txid_index.remove(id);
+                }
+                for i in &tx.vin {
+                    let Ok(t) = <[u8; 32]>::try_from(i.prevout_txid.as_slice()) else {
+                        continue;
+                    };
+                    let key = (t, i.prevout_index);
+                    if let Some(hs) = self.spent.get_mut(&key) {
+                        hs.retain(|x| *x < first);
+                        if hs.is_empty() {
+                            self.spent.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
+        if self.checked_tip.is_some_and(|c| c > h) {
+            self.checked_tip = if h >= self.start { Some(h) } else { None };
+        }
+    }
+}
+
+/// Upstream subtree roots completed before the verified range, per pool, with the starting
+/// tree they were checked against.
+pub type PriorSubtrees = [Option<(String, Vec<crate::rpc::SubtreeRoot>)>; 3];
+
+/// Blocks that full-block checks are fetching right now (block hash -> the check and how many
+/// of its fetches hold the block). Concurrent checks of the same blocks (wallets syncing at
+/// the same time) leave a block to the check that claimed it first and wait for its result,
+/// instead of fetching it again.
+#[derive(Default)]
+pub struct InFlight {
+    claims: Mutex<HashMap<Vec<u8>, (u64, usize)>>,
+    released: Condvar,
+    next_check: AtomicU64,
+}
+
+impl InFlight {
+    fn new_check(&self) -> u64 {
+        self.next_check.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Claims for `check` the blocks no other check is fetching; returns the blocks `check`
+    /// now holds (claimed here, or already its own) with a guard that releases them.
+    fn claim<'a, 'b>(
+        &'a self,
+        check: u64,
+        blocks: &[(u32, &'b CompactBlock)],
+    ) -> (Vec<(u32, &'b CompactBlock)>, Claims<'a>) {
+        let mut m = self.claims.lock().unwrap();
+        let mut mine = Vec::new();
+        let mut keys = Vec::new();
+        for &(h, cb) in blocks {
+            let e = m.entry(cb.hash.clone()).or_insert((check, 0));
+            if e.0 == check {
+                e.1 += 1;
+                mine.push((h, cb));
+                keys.push(cb.hash.clone());
+            }
+        }
+        (
+            mine,
+            Claims {
+                f: self,
+                check,
+                keys,
+            },
+        )
+    }
+
+    /// Waits until some check releases blocks, or `d` passes.
+    fn wait(&self, d: Duration) {
+        let m = self.claims.lock().unwrap();
+        let _ = self.released.wait_timeout(m, d).unwrap();
+    }
+}
+
+/// Blocks claimed by one fetch; released when dropped (after the fetch passed, failed or was
+/// given up).
+struct Claims<'a> {
+    f: &'a InFlight,
+    check: u64,
+    keys: Vec<Vec<u8>>,
+}
+
+impl Drop for Claims<'_> {
+    fn drop(&mut self) {
+        if self.keys.is_empty() {
+            return;
+        }
+        let mut m = self.f.claims.lock().unwrap();
+        for k in &self.keys {
+            if let Some(e) = m.get_mut(k)
+                && e.0 == self.check
+            {
+                e.1 -= 1;
+                if e.1 == 0 {
+                    m.remove(k);
+                }
+            }
+        }
+        drop(m);
+        self.f.released.notify_all();
+    }
+}
+
+pub struct Shared {
+    pub v: RwLock<Verified>,
+    pub prior_subtrees: std::sync::Mutex<PriorSubtrees>,
+    /// Transaction digest witnesses of blocks that just passed the full-block check (height,
+    /// block hash, encoded witnesses), for the syncer to write to the witness file. Only
+    /// collected when there is a data dir.
+    pub new_witnesses: std::sync::Mutex<Vec<WitnessRecord>>,
+    /// Blocks full-block checks are fetching right now.
+    pub in_flight: InFlight,
+    pub peers: PeerPool,
+    pub cfg: Config,
+}
+
+impl Shared {
+    pub fn new(cfg: Config) -> Arc<Self> {
+        Arc::new(Shared {
+            v: RwLock::new(Verified {
+                start: cfg.start_height(),
+                ..Default::default()
+            }),
+            prior_subtrees: Default::default(),
+            new_witnesses: Default::default(),
+            in_flight: Default::default(),
+            peers: PeerPool::new(cfg.peers.clone(), cfg.target_peers, cfg.peer_timeout),
+            cfg,
+        })
+    }
+}
+
+/// The block as served to wallets: the proxy's own tree sizes, no unverifiable fields.
+pub fn servable(b: &StoredBlock) -> CompactBlock {
+    let mut cb = (*b.block).clone();
+    cb.chain_metadata = Some(ChainMetadata {
+        sapling_commitment_tree_size: b.sizes.0,
+        orchard_commitment_tree_size: b.sizes.1,
+        ironwood_commitment_tree_size: b.sizes.2,
+    });
+    for tx in &mut cb.vtx {
+        tx.fee = 0;
+        tx.pq_vin.clear();
+        tx.pq_vout.clear();
+    }
+    cb
+}
+
+/// Why a full-block check did not pass.
+#[derive(Debug)]
+pub enum FullCheckError {
+    /// No P2P peer delivered the blocks (try again later).
+    Unavailable(String),
+    /// The upstream compact block differs from the P2P full block, or the full block is bad.
+    Mismatch(String),
+}
+
+/// P2P attempts per piece of blocks; the pool is refilled when it runs dry.
+const FULL_BLOCK_ATTEMPTS: usize = 6;
+/// `getdata` messages outstanding per peer (see `Peer::fetch_blocks`).
+const PIPELINE_DEPTH: usize = 2;
+
+/// Makes sure every block in `lo..=hi` was compared with its P2P full block. Blocking.
+/// Returns an error naming the first block that could not be checked or did not match.
+pub fn ensure_full_checked(shared: &Shared, lo: u32, hi: u32) -> Result<(), FullCheckError> {
+    ensure_full_checked_ordered(shared, lo, hi, false, &AtomicBool::new(false), |_| {})
+}
+
+/// Like [`ensure_full_checked`], for a stream. The range is split into pieces of
+/// `full_check_piece` blocks in stream order (descending when `reverse`), fetched by up to
+/// `target_peers` peers in parallel; a piece is not given again to a peer that failed it. `progress(n)` is called with the number of blocks, in stream order, that are
+/// checked without a gap; it only grows, and reaches `hi - lo + 1` when this returns `Ok`.
+/// Setting `cancel` stops the work after the pieces in flight (returns `Ok` early).
+pub fn ensure_full_checked_ordered(
+    shared: &Shared,
+    lo: u32,
+    hi: u32,
+    reverse: bool,
+    cancel: &AtomicBool,
+    progress: impl Fn(u32) + Sync,
+) -> Result<(), FullCheckError> {
+    let heights: Vec<u32> = if reverse {
+        (lo..=hi).rev().collect()
+    } else {
+        (lo..=hi).collect()
+    };
+    full_check_heights(shared, heights, cancel, progress)
+}
+
+/// Like [`ensure_full_checked`], for any set of verified heights (in any order, repeats
+/// allowed): all of them in one go, fetched by up to `target_peers` peers in parallel.
+pub fn ensure_full_checked_at(
+    shared: &Shared,
+    mut heights: Vec<u32>,
+) -> Result<(), FullCheckError> {
+    heights.sort_unstable();
+    heights.dedup();
+    full_check_heights(shared, heights, &AtomicBool::new(false), |_| {})
+}
+
+/// Write access without `write()`: a writer waiting on the lock would stop every new reader
+/// (wallet requests) until the syncer releases a long read (a history rebuild, a file write).
+fn write_between_readers(shared: &Shared) -> std::sync::RwLockWriteGuard<'_, Verified> {
+    loop {
+        match shared.v.try_write() {
+            Ok(v) => return v,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => panic!("{e}"),
+        }
+    }
+}
+
+/// The work of [`ensure_full_checked_ordered`] over `heights` (no repeats), in that order;
+/// `progress` counts positions in `heights`.
+fn full_check_heights(
+    shared: &Shared,
+    heights: Vec<u32>,
+    cancel: &AtomicBool,
+    progress: impl Fn(u32) + Sync,
+) -> Result<(), FullCheckError> {
+    use FullCheckError::{Mismatch, Unavailable};
+    let total = heights.len();
+    if !shared.cfg.full_block_check || total == 0 {
+        progress(total as u32);
+        return Ok(());
+    }
+    // the blocks are shared with the verified state, not copied
+    let (chain, blocks): (Arc<HeaderChain>, Vec<Option<Arc<CompactBlock>>>) = {
+        let v = shared.v.read().unwrap();
+        let chain = v
+            .chain
+            .clone()
+            .ok_or_else(|| Unavailable("no header chain yet".into()))?;
+        let mut blocks = Vec::with_capacity(total);
+        for &h in &heights {
+            let b = v
+                .served(h)
+                .ok_or_else(|| Unavailable(format!("block {h} is not verified yet")))?;
+            // None: already checked
+            blocks.push((!b.full_checked).then(|| b.block.clone()));
+        }
+        (chain, blocks)
+    };
+    let piece = shared.cfg.full_check_piece.max(1);
+    let n_pieces = total.div_ceil(piece);
+    let piece_range = |i: usize| i * piece..((i + 1) * piece).min(total);
+
+    struct Work {
+        queue: VecDeque<usize>,
+        attempts: Vec<usize>,
+        done: Vec<bool>,
+        /// pieces done without a gap, from the first
+        frontier: usize,
+        err: Option<FullCheckError>,
+        last: String,
+        /// fetches of each piece in progress, and when the first one started
+        running: Vec<usize>,
+        started: Vec<Option<Instant>>,
+        /// peers that failed each piece
+        failed_by: Vec<Vec<SocketAddr>>,
+        /// blocks and bytes fetched, per peer
+        fetched: HashMap<SocketAddr, (usize, usize)>,
+    }
+    let mut w = Work {
+        queue: VecDeque::new(),
+        running: vec![0; n_pieces],
+        started: vec![None; n_pieces],
+        failed_by: vec![Vec::new(); n_pieces],
+        fetched: HashMap::new(),
+        attempts: vec![0; n_pieces],
+        done: vec![false; n_pieces],
+        frontier: 0,
+        err: None,
+        last: String::from("no P2P peer available"),
+    };
+    for i in 0..n_pieces {
+        if blocks[piece_range(i)].iter().all(Option::is_none) {
+            w.done[i] = true;
+        } else {
+            w.queue.push_back(i);
+        }
+    }
+    let advance = |w: &mut Work| {
+        let before = w.frontier;
+        while w.frontier < n_pieces && w.done[w.frontier] {
+            w.frontier += 1;
+        }
+        if w.frontier != before {
+            progress((w.frontier * piece).min(total) as u32);
+        }
+    };
+    advance(&mut w);
+    let workers = w.queue.len().min(shared.cfg.target_peers.max(1));
+    let started = Instant::now();
+    let check = shared.in_flight.new_check();
+    // The blocks of a piece not checked yet (by this check or another one). `None` when one of
+    // them is no longer the verified block at its height (replaced or dropped by a reorg since
+    // this check started): a check of the old block could never mark it, so the check ends.
+    let unchecked = |i: usize| -> Option<Vec<(u32, &CompactBlock)>> {
+        let v = shared.v.read().unwrap();
+        let mut left = Vec::new();
+        for k in piece_range(i) {
+            let Some(cb) = blocks[k].as_ref() else {
+                continue;
+            };
+            let b = v
+                .served(heights[k])
+                .filter(|b| Arc::ptr_eq(&b.block, cb) || *b.block == **cb)?;
+            if !b.full_checked {
+                left.push((heights[k], &**cb));
+            }
+        }
+        Some(left)
+    };
+    let changed = || Unavailable("verified blocks changed meanwhile (reorg); try again".into());
+    let work = Mutex::new(w);
+    // a mismatch wins over an unavailable piece: it is the finding that matters
+    let fail = |w: &mut Work, e: FullCheckError| {
+        if !matches!(w.err, Some(Mismatch(_))) {
+            w.err = Some(e);
+        }
+    };
+
+    let worker = || {
+        loop {
+            let i = {
+                let mut w = work.lock().unwrap();
+                if w.err.is_some() || cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let i = match w.queue.pop_front() {
+                    Some(i) => i,
+                    // Nothing left to hand out: fetch the oldest piece still in progress from
+                    // this peer as well (one extra copy), so a slow peer does not hold up the
+                    // end of the range; the first copy that arrives is used.
+                    None => match (0..n_pieces)
+                        .filter(|&k| !w.done[k] && w.running[k] == 1)
+                        .min_by_key(|&k| w.started[k])
+                    {
+                        Some(k) => k,
+                        None => return,
+                    },
+                };
+                w.running[i] += 1;
+                w.started[i].get_or_insert_with(Instant::now);
+                (i, w.failed_by[i].clone())
+            };
+            let (i, avoid) = i;
+            // Blocks another check is fetching are left to it: wait for its result, and fetch
+            // them here only if it gives them up.
+            let (todo, claims) = loop {
+                let Some(left) = unchecked(i) else {
+                    let mut w = work.lock().unwrap();
+                    w.running[i] -= 1;
+                    fail(&mut w, changed());
+                    return;
+                };
+                let (mine, claims) = shared.in_flight.claim(check, &left);
+                if !mine.is_empty() || left.is_empty() {
+                    break (mine, claims);
+                }
+                drop(claims);
+                let stop = work.lock().unwrap().err.is_some() || cancel.load(Ordering::Relaxed);
+                if stop {
+                    work.lock().unwrap().running[i] -= 1;
+                    return;
+                }
+                shared.in_flight.wait(Duration::from_millis(500));
+            };
+            if todo.is_empty() {
+                // every block was checked meanwhile
+                let mut w = work.lock().unwrap();
+                w.running[i] -= 1;
+                if !w.done[i] {
+                    w.done[i] = true;
+                    advance(&mut w);
+                }
+                continue;
+            }
+            let (a, b) = (todo[0].0, todo.last().unwrap().0);
+            let peer = shared
+                .peers
+                .take_except(&avoid, Duration::from_secs(10))
+                .or_else(|| {
+                    // peers dropped after errors: reconnect now instead of waiting for the
+                    // syncer's next round
+                    shared.peers.refill();
+                    shared.peers.take_except(&avoid, Duration::from_secs(5))
+                })
+                // every peer we have failed this piece: try them again
+                .or_else(|| shared.peers.take(Duration::from_secs(5)));
+            let addr = peer.as_ref().map(|p| p.addr);
+            let fetched = match peer {
+                None => Err(String::from("no P2P peer available")),
+                Some(mut p) => {
+                    let hashes: Vec<[u8; 32]> = todo
+                        .iter()
+                        .map(|(h, _)| chain.get(*h).unwrap().hash())
+                        .collect();
+                    // A block that does not parse or does not match its verified header (txid
+                    // merkle root) is the peer's fault, not upstream's: the piece goes to
+                    // another peer.
+                    let full = p
+                        .fetch_blocks(&hashes, PIPELINE_DEPTH)
+                        .map_err(|e| e.to_string())
+                        .and_then(|raws| {
+                            let bytes: usize = raws.iter().map(Vec::len).sum();
+                            let fbs = todo
+                                .iter()
+                                .zip(&raws)
+                                .map(|((h, _), raw)| {
+                                    parse_full_block(raw, *h)
+                                        .and_then(|fb| {
+                                            fb.verify_against(chain.get(*h).unwrap()).map(|_| fb)
+                                        })
+                                        .map_err(|e| format!("full block {h}: {e}"))
+                                })
+                                .collect::<Result<Vec<FullBlock>, String>>()?;
+                            Ok((fbs, bytes))
+                        });
+                    match full {
+                        Ok(r) => {
+                            shared.peers.put(p);
+                            Ok(r)
+                        }
+                        Err(e) => {
+                            let m = format!("peer {}: {e}", p.addr);
+                            shared.peers.drop_peer(p);
+                            Err(m)
+                        }
+                    }
+                }
+            };
+            let fbs = match fetched {
+                Ok((fbs, bytes)) => {
+                    let mut w = work.lock().unwrap();
+                    w.running[i] -= 1;
+                    if let Some(a) = addr {
+                        let e = w.fetched.entry(a).or_insert((0, 0));
+                        e.0 += fbs.len();
+                        e.1 += bytes;
+                    }
+                    if w.done[i] {
+                        continue; // the other copy arrived first
+                    }
+                    fbs
+                }
+                Err(m) => {
+                    let mut w = work.lock().unwrap();
+                    w.running[i] -= 1;
+                    w.attempts[i] += 1;
+                    if let Some(a) = addr {
+                        w.failed_by[i].push(a);
+                    }
+                    if w.done[i] || w.running[i] > 0 {
+                        // the other copy arrived, or is still on its way
+                        w.last = m;
+                        continue;
+                    }
+                    w.started[i] = None;
+                    if w.attempts[i] >= FULL_BLOCK_ATTEMPTS {
+                        let e = Unavailable(format!(
+                            "full blocks {}..{} unavailable: {m}",
+                            a.min(b),
+                            a.max(b)
+                        ));
+                        fail(&mut w, e);
+                        return;
+                    }
+                    w.last = m;
+                    // to the front: the stream waits for the earliest pieces
+                    w.queue.push_front(i);
+                    continue;
+                }
+            };
+            // Every compared field is covered by the txids, which the full block's merkle
+            // root check tied to the header: a difference is upstream's.
+            for ((h, cb), fb) in todo.iter().zip(&fbs) {
+                if let Err(e) = compare_compact(cb, fb) {
+                    write_between_readers(shared).bad_block = Some((*h, (*cb).clone()));
+                    let m =
+                        format!("upstream compact block {h} differs from the P2P full block: {e}");
+                    fail(&mut work.lock().unwrap(), Mismatch(m));
+                    return;
+                }
+            }
+            // what a restart needs to repeat this check without the full blocks
+            let mut witnesses: Vec<Option<Vec<u8>>> = if shared.cfg.data_dir.is_some() {
+                todo.iter()
+                    .zip(&fbs)
+                    .map(|((_, cb), fb)| block_witness(cb, fb))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut new_witnesses = Vec::new();
+            {
+                let mut v = write_between_readers(shared);
+                for (j, (h, cb)) in todo.iter().enumerate() {
+                    let k = (*h - v.start) as usize;
+                    // only mark the exact block we compared (a reorg may have replaced it
+                    // meanwhile)
+                    if let Some(b) = v.blocks.get_mut(k)
+                        && *b.block == **cb
+                    {
+                        b.full_checked = true;
+                        if let Some(Some(wb)) = witnesses.get_mut(j).map(Option::take)
+                            && let Ok(hash) = <[u8; 32]>::try_from(cb.hash.as_slice())
+                        {
+                            new_witnesses.push((*h, hash, wb));
+                        }
+                    }
+                }
+            }
+            if !new_witnesses.is_empty() {
+                shared.new_witnesses.lock().unwrap().extend(new_witnesses);
+            }
+            drop(claims);
+            // blocks of the piece left to another check may still be on their way
+            let Some(left) = unchecked(i) else {
+                fail(&mut work.lock().unwrap(), changed());
+                return;
+            };
+            let all_checked = left.is_empty();
+            let mut w = work.lock().unwrap();
+            if !w.done[i] {
+                if all_checked {
+                    w.done[i] = true;
+                    advance(&mut w);
+                } else if w.running[i] == 0 {
+                    w.queue.push_front(i);
+                }
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(worker);
+        }
+    });
+    let w = work.into_inner().unwrap();
+    let (n, bytes) = w
+        .fetched
+        .values()
+        .fold((0, 0), |(n, b), (x, y)| (n + x, b + y));
+    if n >= 1000 {
+        let mut per: Vec<(usize, SocketAddr)> =
+            w.fetched.iter().map(|(a, (x, _))| (*x, *a)).collect();
+        per.sort_by(|x, y| y.cmp(x));
+        let (lo, hi) = (heights.iter().min().unwrap(), heights.iter().max().unwrap());
+        let per: Vec<String> = per.iter().map(|(x, a)| format!("{a} {x}")).collect();
+        eprintln!(
+            "[check] {lo}..={hi}: {n} full blocks, {:.1} MB in {:.1} s from {} peers ({})",
+            bytes as f64 / 1e6,
+            started.elapsed().as_secs_f64(),
+            w.fetched.len(),
+            per.join(", ")
+        );
+    }
+    if let Some(e) = w.err {
+        return Err(e);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    if w.frontier < n_pieces {
+        return Err(Unavailable(format!("full blocks unavailable: {}", w.last)));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zwitness_core::compact::{CompactTx, CompactTxIn};
+
+    fn block(h: u32, spends: &[([u8; 32], u32)]) -> StoredBlock {
+        let tx = CompactTx {
+            index: 0,
+            txid: vec![h as u8; 32],
+            vin: spends
+                .iter()
+                .map(|(t, i)| CompactTxIn {
+                    prevout_txid: t.to_vec(),
+                    prevout_index: *i,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let z = [0u8; 32];
+        StoredBlock {
+            block: Arc::new(CompactBlock {
+                height: h as u64,
+                vtx: vec![tx],
+                ..Default::default()
+            }),
+            txids: vec![[h as u8; 32]],
+            roots: TreeRoots {
+                sapling: z,
+                orchard: z,
+                ironwood: z,
+            },
+            sizes: (0, 0, 0),
+            full_checked: false,
+            subtrees: Default::default(),
+        }
+    }
+
+    /// Block 101 really spends `o`; block 103 (from upstream, not yet full-checked) claims
+    /// the same outpoint in a forged `vin`. Dropping 103 must leave the real spend in place.
+    #[test]
+    fn dropping_a_forged_spend_keeps_the_real_one() {
+        let o = ([7u8; 32], 1);
+        let mut v = Verified {
+            start: 100,
+            ..Default::default()
+        };
+        v.push(block(100, &[]));
+        v.push(block(101, &[o]));
+        v.push(block(102, &[]));
+        v.push(block(103, &[o]));
+        assert_eq!(v.spent.get(&o), Some(&vec![101, 103]));
+        v.truncate(102);
+        assert_eq!(v.spent.get(&o), Some(&vec![101]));
+        v.truncate(100);
+        assert_eq!(v.spent.get(&o), None);
+        assert!(v.spent.is_empty() && v.txid_index.len() == 1);
+    }
+}

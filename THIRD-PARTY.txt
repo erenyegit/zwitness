@@ -1,0 +1,39 @@
+THIRD-PARTY MATERIAL AND TEST DATA
+
+PROTOCOL FILES (in this source)
+zwitness-proxy/proto/service.proto and compact_formats.proto are unchanged copies from
+zcash/lightwallet-protocol, commit d55cc638, MIT. Their licence text is zwitness-proxy/proto/LICENSE
+and must stay with them. The project's own MIT licence is the LICENSE file at the top level.
+
+RUST CRATES (downloaded by cargo, not in this source)
+198 crates are used at run time (Cargo.lock, Linux x86_64). By their own metadata:
+  MIT and/or Apache-2.0, or a choice that includes one of them   most
+  Apache-2.0 only    prost, prost-derive, sync_wrapper, zcash_script, zpq-blake2-160
+  CC0-1.0            secp256k1, secp256k1-sys, bounded-vec
+  ISC                rustls-webpki, untrusted; ring is Apache-2.0 AND ISC
+  BSD-3-Clause       subtle; matchit is MIT AND BSD-3-Clause
+  Unicode-3.0        unicode-ident, with MIT or Apache-2.0
+  CDLA-Permissive    webpki-roots 1.0.12 (certificate list)
+Someone who distributes a compiled program must also provide the notices these licences ask for. No
+such notice file is included here. This is a list, not legal advice.
+
+ORIGIN OF THE CODE
+Constants, limits and the DNS seeder list were taken from or checked against Zebra, zcashd and the
+ZIPs, and comments name the place. Some address test vectors come from Zebra's tests and ZIP 320. A
+text search found no copied files or notices from the projects in PRIOR-WORK.txt. A text search does
+not prove where code comes from, and no similarity analysis was made.
+
+TEST DATA (zwitness-core/tests/fixtures)
+Public Zcash mainnet data recorded on 2026-12-26. No wallet data.
+  headers.bin, headers_long.bin     raw block headers from P2P peers, from height 3,685,000
+  full_HEIGHT.bin                   full blocks from P2P peers
+  compact.bin                       compact blocks from zec.rocks
+  treestate_3684999.json            tree state before NU8, from zec.rocks
+  subtrees_POOL.bin                 subtree roots from zec.rocks
+  witness/HEIGHT.block, .compact    four blocks with other transaction types
+
+TEST TLS FILES (zwitness-proxy/tests/tls)
+ca.pem, cert.pem and key.pem are for one local test. The certificate is for "localhost" and 127.0.0.1
+and is signed by "vlc-proxy test CA", from the project's earlier name. key.pem is public on purpose:
+never use it for a real server, and never add ca.pem to a trust store. The CA's own key is not
+included.

@@ -1,0 +1,3 @@
+[workspace]
+members = ["zwitness-core", "zwitness-p2p", "zwitness-proxy"]
+resolver = "3"

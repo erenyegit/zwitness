@@ -1,0 +1,37 @@
+PRIOR WORK
+Read at the source on 2026-12-27 unless noted. Versions are commit ids.
+
+THE PROBLEM IS KNOWN
+- ZIP 307 (zcash/zips, a9b838e8c902) assumes the server gives a correct view of the chain. It
+  describes header validation as a proposed enhancement that is only partly implemented, with only
+  the previous-block hash checked.
+- The Zcash wallet threat model (zcash.readthedocs.io) lists what a dishonest server can do and names
+  header and tree validation as a planned fix.
+- The Zcash SECURITY.md (zcash/.github, 32940a29b29c) says light wallet servers are trusted for the
+  correctness of the data they return.
+- lightwalletd issue 527 asks for block headers with compact blocks (open).
+- zcash_client_backend (zcash/librustzcash, scanning.rs, d91d70af929e) checks the previous-block hash,
+  height order and tree sizes while scanning.
+
+RELATED PROJECTS
+- zync-flyclient (rotkonetworks/zcli, 6b119ae4e206, MIT). A FlyClient verifier over the ZIP 221
+  history tree, with random samples of headers and a server that supplies proofs. Its README says
+  nullifiers are not covered, because they are not in the history tree.
+- Zinder (ZcashFoundation/zinder, ab13d4800411, MIT). An indexer whose client can verify a shielded
+  scan with history proofs and block witnesses, against a later block the wallet trusts. It needs a
+  server with those features. Choosing the best chain is left to the wallet.
+- zflyclient (ordian, e673ede31943). A FlyClient-style verifier for proofs that its changes to the
+  protocol and to Zaino supply. No licence is stated in the repository.
+- zcash-flyclient (Metalcape, b207615162e8). FlyClient in Python, used with a modified Zebra. No
+  licence is stated in the repository.
+- Zebra pull request 9693 (draft, open): a FlyClient prover.
+- Zaino pull request 1694 (open): a header chain that enforces the header rules, inside the server.
+- "Catching the Fly: Practical Challenges in Making Blockchain FlyClient Real", Perazzo and Capecchi,
+  arXiv 2604.26736, April 2026. Only the abstract was read.
+
+HOW THIS PROJECT DIFFERS
+It needs no lightwalletd changes (of wallets, only zcash-devtool has been tested), checks every header
+after its checkpoint instead of a sample, chooses the chain with the most work itself from P2P peers,
+and compares compact fields, nullifiers included, with full blocks. The price is more download,
+memory and start-up time, and trust in a compiled checkpoint and in reaching an honest peer. This
+list may be incomplete.

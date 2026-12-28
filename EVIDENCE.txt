@@ -1,0 +1,100 @@
+EVIDENCE
+No outside audit has been done. The author ran everything here, with AI assistance.
+
+There are two versions in this file. The project was called vlc-proxy until 2026-12-28 and was then
+renamed to zwitness. The tests and checks were run again after the rename. The wallet comparison, the
+kill test and the measurements were not: they belong to the earlier version.
+
+PART 1: THIS VERSION (zwitness), 2026-12-28
+
+Source, as git object ids (compare with: git ls-tree HEAD)
+  zwitness-core    9c4d5575f9a4669e1ecb821a96a9169f268b4a30
+  zwitness-p2p     dec7371e9b21ef5d6cb1aad4f7f75c70d914cf1c
+  zwitness-proxy   7f0728774030faf4a192c7e20bbb144018ae0f74
+  tools            2bd1c36dd3b3782f63b732c9b0ff3f5e1888bb45
+  Cargo.lock       a479c4ecf2f14791c41e531c2294b64105d88c4b
+MANIFEST.sha256 lists the SHA-256 of every file.
+Program built from it with 1.97.1, SHA-256:
+  85ce3d84e9e9059219fc1208ff69963d45518af4e4df3718e363fd0cd8892f47
+A build in another directory can give another hash.
+Compilers: rustc 1.97.1 (8bab26f4f), 1.91.0 (f8297e351), 1.100.1 (20ddd0171, for fmt, clippy, doc)
+Machine: Linux 6.8 x86_64, 12 threads, 47 GB of memory
+
+Results
+- 132 tests passed on 1.97.1 and on 1.91.0.
+- fmt, clippy with -D warnings (1.100.1 and 1.91.0) and doc with -D warnings gave no warnings.
+- Release build passed. Unknown arguments and bad values were refused with exit code 2.
+- Self-test of tools/: 15 of 15 cases as expected, with an absolute and with a relative directory.
+- Start on a copy of a data directory written before the rename: 178,848 stored blocks were read and
+  checked again, then new headers up to 3,722,783 came from P2P peers and 530 more blocks were
+  checked and stored. No wallet was used in this run.
+
+What the rename changed
+Package, folder and program names, messages, comments, the name the program tells peers
+("/zwitness-p2p:0.1.0/"), and licence and description fields. To check this, the new names were
+mapped back and the result was compared with the earlier source: apart from the package files, only
+comments differed. Versions of the crates in Cargo.lock are the same. The format marks in the data
+files keep the old name.
+
+PART 2: THE EARLIER VERSION (vlc-proxy), up to 2026-12-27
+
+This source is not in this repository. Paths and names in this part are those of that time.
+[test] run for that version   [log] result of a version before it   [calculated] derived
+
+Git tree of its 116 source files: 99e85fb924eb79d46843bd87a90934d566742811
+Program used for the fresh sync: b2d94804c95fd972b088485c6d75d810f10bb72b8b1c3ef84949e360f9bdfb9d
+Second build of the same source: 5b98539571b550d780ea0126f66570806362fb1009082a8428114ea28b7f9741
+The two hashes differ although source and compiler are the same; they were built in different
+directories. The build is not reproducible bit by bit across directories.
+
+TESTS [test]
+132 tests passed on 1.97.1 and on 1.91.0. fmt, clippy (1.100.1 and 1.91.0) and doc gave no warnings.
+In 13 trials one check was removed or changed on purpose; the tests failed each time. One of these
+was missed at first and was caught after the test was extended.
+
+FRESH WALLET SYNC, 2026-12-27 [test], one run
+Both wallets were new: no block rows, note tree shards, checkpoints or cached block files, and the
+whole range from the birthday still to be scanned. This was read from the databases before the sync.
+Both used the same unfunded view-only test key, the birthday 3,543,405 (NU7 activation) and
+zcash-devtool 952200c3. A new wallet gets one thing from the server at creation: the tree state of
+the block before its birthday. That is a starting point, not a scan result. The proxy started with an
+empty data directory.
+                                   through the proxy          directly
+  before the wallet can start      165 s                      -
+  wallet sync, first try           219 s                      47 s
+  rows in the first sync           178,812                    178,819
+  network received                 0.50 GB + 3.93 GB          0.15 GB
+Proxy: 268 s of CPU time, 1.87 GB peak memory, 534 MB of data on disk. The wallet itself used 166 s
+and 174 s of CPU time and 113 MB of memory. Network numbers are for the whole machine, which was
+otherwise idle. The proxy wallet ran first and the direct one after it, so conditions were not
+identical. A cold disk cache and small machines were not tested.
+Copies of both wallets were then synced to the same height, 3,722,228, and compared:
+  block rows                       178,824 in each, 0 differ
+  checkpoint positions             515 common in each pool, 0 differ
+  roots at 3,543,696 and 3,722,228 present and equal for Sapling, Orchard and Ironwood
+The second build, restarted on a copy of that data, checked the stored blocks again
+in 57 s, and the comparison passed again at 3,722,252 with the scripts in tools/.
+This does not show that balances, note data or spending are right: the account had no funds.
+
+OTHER RUNS
+- Nine SIGKILLs while files were growing; afterwards 1000 of 1000 compared blocks were equal to the
+  server's, apart from the removed fee and post-quantum fields. [test] The program was built just
+  before a last change that touched test code only.
+- One slow peer with a competing branch, 200 ms per answer: it held header sync for 26.0 s before a
+  fix and 5.1 s after it, one run each. [test]
+- Checking stored blocks after a restart did not get faster in the last performance round: 46 to
+  48 s against 44 to 49 s. [log]
+- Serving near the tip after a restart: 66.8 and 71.5 s before a change, 42.4 and 44.4 s after it, warm
+  disk cache, two runs each. [log]
+- First sync from NU8: 30.3 s with one good peer (one run), 49.3 and 60.8 s with peers taking turns.
+  With a bad peer the older method had not finished after 170 and 250 s. [log]
+These ranges and conditions differ, so they do not add up to one speed figure.
+
+FAILED RUNS
+- A test with a fixed 4 s wait failed once on a busy machine. It now checks the result, not the time.
+- The self-test in tools/ failed 3 of 14 cases when given a relative directory. It was fixed, and a
+  case was added.
+
+WHAT MUST BE RUN AGAIN AFTER A CHANGE
+Any source change: all tests, fmt, clippy, doc and the program hash. Peer sync code: the slow-peer
+measurement. Storage code: the kill test. Service or sync code: the fresh wallet comparison.

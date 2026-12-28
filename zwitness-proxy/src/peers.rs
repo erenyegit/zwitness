@@ -1,0 +1,168 @@
+//! A small pool of P2P connections shared by the syncer and the full-block checks.
+//!
+//! Zebra accepts one connection per IP and refuses a reconnect within 119 s
+//! (`DEFAULT_MAX_CONNS_PER_IP`, `MIN_PEER_RECONNECTION_DELAY`), so connections are kept and
+//! reused, and an address is not retried for 130 s.
+
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::Mutex;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use zwitness_p2p::Peer;
+
+use crate::PeerSource;
+
+const RETRY_AFTER: Duration = Duration::from_secs(130);
+
+struct Inner {
+    idle: Vec<Peer>,
+    in_use: HashSet<SocketAddr>,
+    tried: HashMap<SocketAddr, Instant>,
+}
+
+pub struct PeerPool {
+    inner: Mutex<Inner>,
+    source: PeerSource,
+    target: usize,
+    timeout: Duration,
+}
+
+impl PeerPool {
+    pub fn new(source: PeerSource, target: usize, timeout: Duration) -> Self {
+        PeerPool {
+            inner: Mutex::new(Inner {
+                idle: Vec::new(),
+                in_use: HashSet::new(),
+                tried: HashMap::new(),
+            }),
+            source,
+            target,
+            timeout,
+        }
+    }
+
+    /// Connected peers (idle or busy).
+    pub fn connected(&self) -> usize {
+        self.inner.lock().unwrap().in_use.len()
+    }
+
+    /// Takes an idle peer, waiting up to `wait` for one to come back.
+    pub fn take(&self, wait: Duration) -> Option<Peer> {
+        self.take_except(&[], wait)
+    }
+
+    /// Takes an idle peer whose address is not in `avoid`, waiting up to `wait` for one to
+    /// come back. Returns `None` at once when every connected peer is in `avoid`.
+    pub fn take_except(&self, avoid: &[SocketAddr], wait: Duration) -> Option<Peer> {
+        let end = Instant::now() + wait;
+        loop {
+            {
+                let mut g = self.inner.lock().unwrap();
+                if let Some(i) = g.idle.iter().rposition(|p| !avoid.contains(&p.addr)) {
+                    return Some(g.idle.remove(i));
+                }
+                if !avoid.is_empty() && g.in_use.iter().all(|a| avoid.contains(a)) {
+                    return None;
+                }
+            }
+            if Instant::now() >= end {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Returns a peer that is still usable.
+    pub fn put(&self, p: Peer) {
+        self.inner.lock().unwrap().idle.insert(0, p);
+    }
+
+    /// Forgets a peer after an error (the connection is closed when it is dropped).
+    pub fn drop_peer(&self, p: Peer) {
+        self.inner.lock().unwrap().in_use.remove(&p.addr);
+    }
+
+    /// Services every idle peer once (answers pings, drops gossip); peers that fail are
+    /// forgotten. Busy peers are serviced by whoever is using them. All at once, and each peer
+    /// is back in the pool as soon as it is done: one that keeps sending can take the whole
+    /// peer timeout, and must not make the others miss their pings or be missing meanwhile.
+    pub fn keepalive(&self) {
+        let idle: Vec<Peer> = std::mem::take(&mut self.inner.lock().unwrap().idle);
+        self.service(idle, |p| self.put(p));
+    }
+
+    /// Services peers held by the caller, at once; returns the ones still usable.
+    pub fn service_held(&self, held: Vec<Peer>) -> Vec<Peer> {
+        let ok = Mutex::new(Vec::with_capacity(held.len()));
+        self.service(held, |p| ok.lock().unwrap().push(p));
+        ok.into_inner().unwrap()
+    }
+
+    fn service(&self, peers: Vec<Peer>, ok: impl Fn(Peer) + Sync) {
+        thread::scope(|s| {
+            for mut p in peers {
+                let ok = &ok;
+                s.spawn(move || match p.service_idle() {
+                    Ok(_) => ok(p),
+                    Err(e) => {
+                        eprintln!("[peers] {} dropped while idle: {e}", p.addr);
+                        self.drop_peer(p);
+                    }
+                });
+            }
+        });
+    }
+
+    /// Connects new peers in parallel until `target` are connected or candidates run out.
+    pub fn refill(&self) -> usize {
+        let candidates: Vec<SocketAddr> = {
+            let mut g = self.inner.lock().unwrap();
+            let need = self.target.saturating_sub(g.in_use.len());
+            if need == 0 {
+                return 0;
+            }
+            let all: Vec<SocketAddr> = match &self.source {
+                PeerSource::Fixed(v) => v.clone(),
+                PeerSource::Seeds => zwitness_p2p::seeds::resolve_mainnet()
+                    .into_iter()
+                    .map(|(a, _)| a)
+                    .collect(),
+            };
+            let now = Instant::now();
+            g.tried.retain(|_, t| now.duration_since(*t) < RETRY_AFTER);
+            let fresh: Vec<SocketAddr> = all
+                .into_iter()
+                .filter(|a| {
+                    !g.in_use.contains(a)
+                        && (!g.tried.contains_key(a) || matches!(self.source, PeerSource::Fixed(_)))
+                })
+                .take(48)
+                .collect();
+            for a in &fresh {
+                g.tried.insert(*a, now);
+            }
+            fresh
+        };
+        let (tx, rx) = mpsc::channel();
+        for a in candidates {
+            let tx = tx.clone();
+            let timeout = self.timeout;
+            thread::spawn(move || {
+                let _ = tx.send(Peer::connect(a, timeout));
+            });
+        }
+        drop(tx);
+        let mut added = 0;
+        for p in rx.into_iter().flatten() {
+            let mut g = self.inner.lock().unwrap();
+            if g.in_use.len() < self.target && g.in_use.insert(p.addr) {
+                g.idle.push(p);
+                added += 1;
+            }
+        }
+        added
+    }
+}

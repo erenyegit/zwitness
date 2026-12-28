@@ -1,0 +1,79 @@
+SCOPE
+
+NETWORK AND HEIGHTS
+Zcash mainnet only. Two starting points, chosen with --from:
+  nu7  from NU7 activation, height 3,543,405 (default)
+  nu8  from NU8 activation, height 3,685,000
+Wallets with an earlier birthday are not supported. A later network upgrade needs a new version of
+this program.
+
+WHAT IS CHECKED BEFORE A BLOCK IS SERVED
+1. Headers: Equihash solution, difficulty, time rules and links, from a checkpoint in the source.
+2. Transaction list: the transaction ids rebuild the merkle root in the header.
+3. Note commitments: the Sapling, Orchard and Ironwood trees and the ZIP 221 history tree are
+   rebuilt from the compact blocks and must match a later header. So the newest header's own block
+   is not served until the next header is known.
+4. Compact fields (transaction ids, nullifiers, ephemeral keys, ciphertexts, transparent inputs and
+   outputs): compared with the full block from a P2P peer, or after a restart with stored digest
+   data that must reproduce every transaction id. --no-full-block-check turns this off and is for
+   experiments only.
+The fee field is set to zero, post-quantum fields are removed, and tree sizes are the proxy's own.
+
+WHAT IT TRUSTS OR ASSUMES
+- The checkpoint compiled into the source (heights 3,543,517 and 3,685,112).
+- Peers. The proxy follows the chain with the most work among the branches its connected peers
+  send. That is the network's chain only if at least one connected peer follows it and answers in
+  time. If every connected peer is dishonest, the proxy can be kept behind, or be given a branch
+  those peers mined themselves at the required difficulty.
+- Peer discovery: IPv4 addresses from five public DNS seeders, or only the addresses given with
+  --peers. Addresses that peers know of are not requested or used.
+- Fork depth: a competing branch must overtake within 20,000 headers of the fork.
+- The local clock: headers more than two hours ahead of it are refused. A wrong clock can hold the
+  proxy back or make it drop and download stored headers again.
+- The miners, for all rules it does not check: scripts, signatures, proofs, amounts, double spends.
+
+CALLS
+Served from verified data:
+  GetLatestBlock, GetBlock, GetBlockRange, GetBlockNullifiers, GetBlockRangeNullifiers,
+  GetTreeState, GetLatestTreeState
+Partly checked:
+  GetSubtreeRoots       roots completed in the verified range are computed here. Earlier ones come
+                        from the server and must fit the verified starting tree, but their heights
+                        and block hashes are the server's word.
+  GetTransaction        the transaction is in the verified block at that height. For v5 and later
+                        its id does not cover signatures, proofs and scripts, so these are the
+                        server's word.
+  GetTaddressTxids, GetTaddressTransactions
+                        each returned transaction is real and concerns the address. Missing ones
+                        cannot be detected.
+  GetAddressUtxos (+Stream)
+                        each output is real and pays the address. It is not proven to be unspent,
+                        and missing ones cannot be detected.
+  GetLightdInfo         heights and branch id are the proxy's own, the chain name is checked, the
+                        other fields are the server's word.
+Passed on unchecked:
+  SendTransaction       the server can refuse or drop a transaction.
+Not supported (UNIMPLEMENTED):
+  GetTaddressBalance (+Stream), GetMempoolTx, GetMempoolStream, GetStandardFee, Ping, and
+  post-quantum transparent data
+
+WHAT IT DOES NOT PROVIDE
+- Completeness. The server can leave out transactions of an address or stop sending new blocks. A
+  wallet can then miss a payment or show an old or wrong balance.
+- Freshness. If the server or the peers stop, the proxy keeps serving the old tip. GetLightdInfo
+  shows the newest header height as estimatedHeight, but there is no warning about data age.
+- Privacy. The server still sees transaction ids, transparent addresses and sent transactions, now
+  from the proxy's address. Peers see that address and which full blocks it fetches. Without
+  --peers, the DNS seeders are looked up too.
+
+COMPARED WITH A FULL NODE AND WITH FLYCLIENT
+A full node checks every consensus rule. This program checks proof of work and the commitments in
+headers and leaves the other rules to the miners.
+FlyClient checks a small random sample of headers with proofs from a server that supports it. This
+program downloads and checks every header after its checkpoint, which costs more data, and works
+with an unchanged lightwalletd.
+
+WALLETS TRIED
+zcash-devtool, commit 952200c3 (built on zcash_client_backend), with a view-only account that never
+held funds: creating the account, a first sync and later syncs. Receiving, spending and balances
+were not tried. No mobile or desktop wallet app was tried.

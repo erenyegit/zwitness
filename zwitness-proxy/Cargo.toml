@@ -1,0 +1,32 @@
+[package]
+name = "zwitness-proxy"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+default-run = "zwitness"
+description = "Experimental verifying proxy for Zcash light wallets."
+
+[[bin]]
+name = "zwitness"
+path = "src/main.rs"
+
+[dependencies]
+zwitness-core = { path = "../zwitness-core" }
+zwitness-p2p = { path = "../zwitness-p2p" }
+tonic = { version = "0.14", features = ["transport", "tls-ring", "tls-webpki-roots"] }
+tonic-prost = "0.14"
+prost = "0.14"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+hex = "0.4"
+zcash_protocol = "0.12.1"
+
+[dev-dependencies]
+zcash_primitives = "0.32.1"
+incrementalmerkletree = "0.9"
+sapling = { package = "sapling-crypto", version = "0.10.1" }
+orchard = "0.17"
+
+[build-dependencies]
+tonic-prost-build = "0.14"

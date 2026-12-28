@@ -1,0 +1,15 @@
+[package]
+name = "zwitness-p2p"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Minimal Zcash mainnet P2P client: headers and full blocks, verified with zwitness-core"
+
+[dependencies]
+zwitness-core = { path = "../zwitness-core" }
+sha2 = "0.10"
+hex = "0.4"
+
+[dev-dependencies]
+zwitness-core = { path = "../zwitness-core", features = ["test-util"] }

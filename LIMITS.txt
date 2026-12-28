@@ -1,0 +1,42 @@
+KNOWN LIMITS
+
+RESOURCES
+- No limit on concurrent requests, threads or memory. In the measured first sync one wallet took the
+  proxy to 1.9 GB of memory.
+- No health signal and no data-age signal.
+
+TIME
+- A peer is asked for no more headers after 5 seconds of its turn. This is a budget looked at between
+  requests, not a deadline: a request already under way can add up to 10 s to send and 10 s to
+  answer, and the search for a distant fork can take up to 6 requests.
+- One thread does headers, reorgs, checks and new blocks in turn. The whole round has no time limit,
+  and neither has the CPU time for verification. Calls to the server and batches of blocks have a
+  60 s limit each.
+
+FORKS
+- A competing branch is given up after 20,000 headers if it has not overtaken, with a warning in the
+  log. The same peer can offer it again.
+- A partly downloaded branch is kept for the next round, but is lost when that peer disconnects.
+- Peers that keep offering weaker branches are not penalised.
+
+ERRORS DURING A REORG
+- Block, tree state and subtree requests return the retryable UNAVAILABLE. Transaction and address
+  queries can still return DATA_LOSS for an honest answer when the chain changes during the request.
+  A wallet may treat that as permanent.
+- If the only connected peer lies about a full block, good blocks can be dropped and downloaded
+  again. They are not replaced by false ones.
+
+DISK
+Tested with injected errors: partial writes, rewriting, set_len, sync and seek errors, and a failed
+rollback. Tested on the real program, before the rename: nine kills (SIGKILL) while a file was
+growing. Six left a partial record, which the next start removed.
+Not tested: power loss, writes reordered by the disk, and errors of open, read or rename. The unit
+tests inject sync errors but do not call the real sync.
+
+NOT MEASURED OR TRIED
+- Cold disk cache, small machines, many clients.
+- Mobile and desktop wallet apps, and how they react to the unsupported calls and error codes.
+- Receiving, spending and balances with a funded wallet.
+- Systems other than Linux x86_64.
+- Review by anyone outside the project. It was developed with AI assistance, and all tests and code
+  reading so far come from that same work.

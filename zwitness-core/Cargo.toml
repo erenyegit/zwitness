@@ -1,0 +1,25 @@
+[package]
+name = "zwitness-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Verification core of zwitness: headers, commitments, compact and full blocks (Zcash mainnet, from NU7 activation)"
+
+[features]
+# For tests only: chains with headers that carry no proof of work.
+test-util = []
+
+[dependencies]
+equihash = "0.3.1"
+zcash_primitives = "0.32.1"
+zcash_protocol = "0.12.1"
+zcash_history = "0.6.0"
+sapling = { package = "sapling-crypto", version = "0.10.1" }
+orchard = "0.17"
+incrementalmerkletree = "0.9"
+primitive-types = { version = "0.12", default-features = false }
+sha2 = "0.10"
+blake2b_simd = "1"
+prost = "0.14"
+hex = "0.4"

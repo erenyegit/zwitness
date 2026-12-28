@@ -1,0 +1,80 @@
+USAGE
+
+REQUIREMENTS
+- Linux x86_64 was used for all tests. Other systems were not tried.
+- Rust 1.97.1 (1.91.0 also passes the tests), a C compiler, and protoc (3.21.12 was used).
+- About 0.6 GB of disk for data when starting from NU7, and about 2 GB of free memory.
+- Outgoing TCP to a lightwalletd server and to Zcash peers on port 8233.
+- For the wallet comparison: Python 3, bash, and a zcash-devtool build.
+
+BUILD
+    export CARGO_INCREMENTAL=0
+    git clone https://github.com/erenyegit/zwitness
+    cd zwitness
+    cargo +1.97.1 build --release --locked -p zwitness-proxy
+The program is target/release/zwitness. Add --offline once the crates are downloaded.
+
+RUN
+    ./target/release/zwitness --data-dir ./zwitness-data
+Defaults: server https://zec.rocks:443, listening on 127.0.0.1:9067 without TLS, start at NU7,
+peers from DNS seeders.
+    --upstream URL          another lightwalletd server
+    --listen ADDR           another address. Do not expose it to a network you do not trust.
+    --from nu7|nu8          starting point
+    --peers IP:PORT,...     only these peers
+    --tls-cert, --tls-key   PEM files, both or neither
+    --poll-secs N           time between rounds
+There is no --help option; this list is complete except for --no-full-block-check (SCOPE.txt).
+Until the first blocks are verified, wallet calls return UNAVAILABLE. Try again later. Then point
+the wallet at the proxy, for example:
+    zcash-devtool wallet -w WALLET_DIR sync -s 127.0.0.1:9067
+The wallet's birthday must be 3,543,405 or later (3,685,000 with --from nu8).
+
+STOP
+Press Ctrl-C, or send SIGTERM to the process id you started. If a script started it in the
+background, use SIGTERM: the shell may make it ignore Ctrl-C. There is no special shutdown step. A
+record that was being written is cut off at the next start and fetched again.
+
+DATA DIRECTORY
+Three files: headers, compact blocks, and digest data for full-block checks. At height 3,722,228
+from NU7 they took 534 MB (266 + 210 + 57). That is about 3 KB per block, or roughly 10 MB a day at
+25 s per block (calculated). Everything read back is checked again.
+Without --data-dir nothing is stored and every start downloads everything again. The directory holds
+public chain data and the range your wallet asked for, but no wallet keys.
+Each file begins with a format mark such as "vlc-headers-v1". It comes from the project's earlier
+name. The format did not change, so data written before the rename can still be used.
+
+TESTS
+    cargo +1.97.1 test --workspace --locked
+    cargo +1.91.0 test --workspace --locked
+    cargo +1.100.1 fmt --all -- --check
+    cargo +1.100.1 clippy --workspace --all-targets --locked -- -D warnings
+    cargo +1.91.0 clippy --workspace --all-targets --locked -- -D warnings
+    RUSTDOCFLAGS="-D warnings" cargo +1.100.1 doc --workspace --no-deps --locked
+Expected: exit code 0 for each, and 132 tests passed. The tests need no network: they use recorded
+mainnet blocks and fake peers and servers. Use a separate CARGO_TARGET_DIR for each copy of the
+source you compare.
+
+COMPARING TWO WALLETS
+The scripts in tools/ compare a wallet synced through the proxy with one synced directly.
+Test of the scripts themselves, without network or real wallets (the directory must be new):
+    python3 -I tools/gate_selftest.py ./selftest-1
+Expected: exit code 0 and "15/15 cases as expected".
+Real comparison: copy tools/tree_roots.rs into the examples/ directory of zcash-devtool (commit
+952200c3) and build it there with
+    cargo build --release --example tree_roots
+Create two wallets with the same viewing key and birthday, one with -s 127.0.0.1:9067 and one with
+-s zecrocks, and sync both. Use a test key without funds. Bring them to the same height, then:
+    python3 -I tools/wallet_gate.py WALLET_A WALLET_B --tree-roots PATH/tree_roots --work ./gate-1
+tools/same_height.sh does the last two steps on copies of the wallets. Its settings are described
+at the top of the file.
+
+EXIT CODES
+  wallet_gate.py, same_height.sh    0 all checks passed; 1 a difference, a missing root, or the
+                                    heights never met; 2 the check could not run
+  gate_selftest.py                  0 every case as expected; 1 otherwise
+  zwitness                          1 server or TLS file unusable at start; 2 wrong option;
+                                    101 invalid option value or the listen address is taken.
+                                    After Ctrl-C or SIGTERM a shell shows 130 or 143.
+A passing comparison covers block rows, checkpoint positions and note commitment tree roots. It says
+nothing about balances, note data or spending.

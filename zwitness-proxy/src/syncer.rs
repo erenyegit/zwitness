@@ -1,0 +1,1362 @@
+//! Background sync: headers from P2P, compact blocks from upstream, verification, history check.
+//!
+//! One round:
+//! 1. keep enough P2P peers; bootstrap the header chain from the checkpoint once; let every peer
+//!    offer newer or competing headers (most work wins, see `zwitness_p2p::sync`);
+//! 2. if the chain reorganised below the stored blocks, drop the replaced blocks and rebuild
+//!    the history tree;
+//! 3. check `hashBlockCommitments` of the header right after the last stored block (full block
+//!    from P2P for its authDataRoot) -> everything stored so far becomes servable;
+//! 4. fetch new compact blocks from upstream (all pool types), check each against its header,
+//!    append it to the note trees and the history tree, store it;
+//! 5. repeat step 3.
+//!
+//! A failed history check means upstream served wrong note commitments (or a wrong starting
+//! tree state) somewhere after the last checked block: those blocks are dropped and nothing new
+//! is served until a later round passes.
+//!
+//! With `data_dir` set, the header chain and the checked blocks (with the starting tree state)
+//! are also written to disk (`store`). After a restart they are read back and go through the
+//! same steps as data from the network: headers through `HeaderChain`, the tree state through
+//! the checks of an upstream answer, blocks through step 4 and then step 3. Nothing read from
+//! disk is served before those checks pass; a block that fails is cut from the file.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tokio::runtime::Handle;
+use tonic::transport::Channel;
+use zwitness_core::chain::HeaderChain;
+use zwitness_core::compact::{CompactBlock, verify_compact_block};
+use zwitness_core::fullblock::{compare_compact, parse_full_block};
+use zwitness_core::header::BlockHeader;
+use zwitness_core::history::{EpochHistory, TreeMark, TreeRoots};
+use zwitness_core::params::{branch_id_at, epoch_start};
+use zwitness_core::txwitness::check_block_witness;
+use zwitness_core::util::verify_threads;
+use zwitness_p2p::Peer;
+use zwitness_p2p::sync::{MAX_BRANCH_LEN, bootstrap, sync_from_peer_for};
+
+use crate::rpc::compact_tx_streamer_client::CompactTxStreamerClient;
+use crate::rpc::{BlockId, BlockRange, ChainSpec, Empty, TreeState};
+use crate::state::{Shared, StoredBlock};
+use crate::store::{BlockFile, HeaderFile, WitnessFile};
+
+type Client = CompactTxStreamerClient<Channel>;
+
+pub struct Syncer {
+    shared: Arc<Shared>,
+    rt: Handle,
+    client: Client,
+    chain: Option<HeaderChain>,
+    history: Option<EpochHistory>,
+    /// First verified height (activation of the starting epoch).
+    start: u32,
+    /// Header file, when `data_dir` is set.
+    store: Option<HeaderFile>,
+    /// Block file, when `data_dir` is set.
+    block_file: Option<BlockFile>,
+    /// Whether the block file was read (once, in the first round).
+    block_file_read: bool,
+    /// Witness file, when `data_dir` is set.
+    witness_file: Option<WitnessFile>,
+    /// Witnesses read from the witness file for blocks in `disk`, not checked yet. A block
+    /// from `disk` whose witness passes `check_block_witness` counts as full-block checked.
+    disk_witness: HashMap<u32, Vec<u8>>,
+    /// Blocks from `disk` marked full-block checked by their witness, and witnesses that did
+    /// not pass (for logs).
+    witness_used: (u64, u64),
+    /// Blocks from the block file stored so far, and when that started: the totals of the
+    /// summary line, kept across calls of `store_from_disk` that stopped to retry.
+    disk_progress: (u64, Option<Instant>),
+    /// Starting tree state read from the block file, not checked yet.
+    disk_tree: Option<TreeState>,
+    /// Blocks read from the block file, not checked yet; they are checked and stored before
+    /// anything new is asked from upstream.
+    disk: VecDeque<CompactBlock>,
+    /// Note tree frontiers after some stored blocks (oldest first), taken from `history`
+    /// while it matched the stored blocks: dropping blocks restores the history from the
+    /// newest one below instead of recomputing every root since the epoch start.
+    marks: Vec<TreeMark>,
+    /// Whether upstream's tip was last seen `UPSTREAM_LAG_NOTE` or more blocks behind the P2P
+    /// header tip (logged when this changes).
+    upstream_behind: bool,
+}
+
+/// Blocks upstream's tip may be behind the P2P header tip before the log says so.
+const UPSTREAM_LAG_NOTE: u32 = 3;
+
+/// Least number of peers asked for the block a commitment check needs (see
+/// `check_commitments`); the target number of peers when that is larger.
+const COMMITMENT_PEERS: usize = 4;
+
+/// Marks kept at every height; older ones are thinned to one per `MARK_SPACING` heights.
+const RECENT_MARKS: usize = 64;
+
+/// After this time a peer is asked for no further headers and the next one gets a turn. Not a
+/// deadline: see `sync_from_peer_for` for what may still be under way then.
+const HEADER_TURN: Duration = Duration::from_secs(5);
+
+/// Bytes of upstream compact blocks read before they are checked and stored (1000 ordinary
+/// blocks are about 1 MB).
+const STREAM_BATCH_BYTES: usize = 64 << 20;
+const MARK_SPACING: u32 = 1_000;
+
+/// Where blocks being stored came from (for messages).
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Upstream,
+    Disk,
+}
+
+impl Source {
+    fn rejected(self) -> &'static str {
+        match self {
+            Source::Upstream => "UPSTREAM DATA REJECTED",
+            Source::Disk => "DATA DIR BLOCK REJECTED",
+        }
+    }
+}
+
+/// Why storing a batch stopped.
+enum StoreStop {
+    /// A block failed a check (it and everything after it were not stored).
+    Rejected(String),
+    /// Anything else (no peer for a commitment check, ...); try again later.
+    Other(String),
+}
+
+fn display_hex(h: [u8; 32]) -> String {
+    let mut r = h;
+    r.reverse();
+    hex::encode(r)
+}
+
+impl Syncer {
+    pub fn new(shared: Arc<Shared>, rt: Handle, client: Client) -> Self {
+        let start = shared.cfg.start_height();
+        let dir = shared
+            .cfg
+            .data_dir
+            .as_ref()
+            .and_then(|d| match std::fs::create_dir_all(d) {
+                Ok(()) => Some(d.clone()),
+                Err(e) => {
+                    eprintln!("[store] {}: {e}; nothing will be kept on disk", d.display());
+                    None
+                }
+            });
+        let store = dir
+            .as_ref()
+            .map(|d| HeaderFile::new(d, &shared.cfg.checkpoint));
+        let block_file = dir.as_ref().map(|d| BlockFile::new(d, start));
+        let witness_file = dir.as_ref().map(|d| WitnessFile::new(d, start));
+        Syncer {
+            shared,
+            rt,
+            client,
+            chain: None,
+            history: None,
+            start,
+            store,
+            block_file,
+            block_file_read: false,
+            witness_file,
+            disk_witness: HashMap::new(),
+            witness_used: (0, 0),
+            disk_progress: (0, None),
+            disk_tree: None,
+            disk: VecDeque::new(),
+            marks: Vec::new(),
+            upstream_behind: false,
+        }
+    }
+
+    /// Runs rounds forever (call from a plain thread, not from the async runtime).
+    pub fn run(mut self) {
+        // idle P2P connections must answer pings within 20 s, also during long verification work
+        let shared = self.shared.clone();
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_secs(5));
+                shared.peers.keepalive();
+            }
+        });
+        loop {
+            if let Err(e) = self.round() {
+                eprintln!("[sync] {e}");
+                self.shared.v.write().unwrap().last_error = Some(e);
+            }
+            thread::sleep(self.shared.cfg.poll);
+        }
+    }
+
+    pub fn round(&mut self) -> Result<(), String> {
+        let r = self.round_inner();
+        self.save_blocks();
+        r
+    }
+
+    fn round_inner(&mut self) -> Result<(), String> {
+        self.read_block_file();
+        self.sync_headers()?;
+        self.handle_reorg()?;
+        self.drop_bad_block()?;
+        self.ensure_history()?;
+        self.check_commitments()?;
+        let fetched = self.fetch_blocks();
+        self.check_commitments()?;
+        fetched?;
+        self.shared.v.write().unwrap().last_error = None;
+        Ok(())
+    }
+
+    /// Reads the block file once. Its tree state and blocks are only queued here; they are
+    /// checked like upstream data before anything is stored (`ensure_history`,
+    /// `store_from_disk`).
+    fn read_block_file(&mut self) {
+        if self.block_file_read {
+            return;
+        }
+        self.block_file_read = true;
+        let Some(bf) = self.block_file.as_mut() else {
+            return;
+        };
+        let t0 = Instant::now();
+        match bf.load() {
+            Ok(Some(l)) => {
+                eprintln!(
+                    "[store] {} blocks ({:.0} MB) read from {} in {:.1} s; checking them again{}",
+                    l.blocks.len(),
+                    l.bytes as f64 / 1e6,
+                    bf.path().display(),
+                    t0.elapsed().as_secs_f64(),
+                    if l.cut > 0 {
+                        format!(
+                            "; {} bytes of a partial or unreadable record cut off",
+                            l.cut
+                        )
+                    } else {
+                        String::new()
+                    }
+                );
+                self.disk_tree = Some(l.start_tree);
+                self.disk = l.blocks.into();
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("[store] {e}; blocks will not be kept on disk");
+                self.block_file = None;
+            }
+        }
+        self.read_witness_file();
+    }
+
+    /// Reads the witnesses of the blocks read from the block file (after them). They are only
+    /// used for exactly those blocks, after `check_block_witness` (`store_queue`).
+    fn read_witness_file(&mut self) {
+        let Some(wf) = self.witness_file.as_mut() else {
+            return;
+        };
+        let t0 = Instant::now();
+        let blocks = self.disk.make_contiguous();
+        match wf.load(blocks) {
+            Ok(l) => {
+                if l.bytes > 0 {
+                    eprintln!(
+                        "[store] witnesses of {} blocks ({:.0} MB) read from {} in {:.1} s{}{}",
+                        l.witnesses.len(),
+                        l.bytes as f64 / 1e6,
+                        wf.path().display(),
+                        t0.elapsed().as_secs_f64(),
+                        if l.dropped > 0 {
+                            format!("; {} records for no stored block dropped", l.dropped)
+                        } else {
+                            String::new()
+                        },
+                        if l.cut > 0 {
+                            format!(
+                                "; {} bytes of a partial or unreadable record cut off",
+                                l.cut
+                            )
+                        } else {
+                            String::new()
+                        }
+                    );
+                }
+                self.disk_witness = l.witnesses;
+            }
+            Err(e) => {
+                eprintln!("[store] {e}; witnesses will not be kept on disk");
+                self.witness_file = None;
+            }
+        }
+    }
+
+    /// Writes newly checked blocks to the block file.
+    fn save_blocks(&mut self) {
+        let Some(bf) = self.block_file.as_mut() else {
+            return;
+        };
+        let t0 = Instant::now();
+        let v = self.shared.v.read().unwrap();
+        match bf.save(&v) {
+            Ok(n) if n >= 1_000 => eprintln!(
+                "[store] {n} blocks written to {} in {:.1} s",
+                bf.path().display(),
+                t0.elapsed().as_secs_f64()
+            ),
+            Ok(_) => {}
+            Err(e) => eprintln!("[store] {e}"),
+        }
+        drop(v);
+        self.save_witnesses();
+    }
+
+    /// Writes the witnesses of blocks that passed the full-block check since the last call.
+    fn save_witnesses(&mut self) {
+        let recs = std::mem::take(&mut *self.shared.new_witnesses.lock().unwrap());
+        let Some(wf) = self.witness_file.as_mut() else {
+            return;
+        };
+        match wf.append(&recs) {
+            Ok(n) if n >= 1_000 => {
+                eprintln!(
+                    "[store] witnesses of {n} blocks written to {}",
+                    wf.path().display()
+                )
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("[store] {e}"),
+        }
+    }
+
+    /// Drops blocks from height `h` on from the block file and from the queue of blocks read
+    /// from it (they failed a check or were replaced).
+    fn forget_disk_blocks_from(&mut self, h: u32) {
+        self.disk.clear();
+        self.disk_witness.clear();
+        if let Some(bf) = self.block_file.as_mut()
+            && let Err(e) = bf.cut(h.saturating_sub(self.start) as usize)
+        {
+            eprintln!("[store] {e}");
+        }
+    }
+
+    /// Runs a call to upstream, for at most `upstream_stall`.
+    fn wait_upstream<T>(
+        &self,
+        call: impl Future<Output = Result<T, tonic::Status>>,
+    ) -> Result<T, tonic::Status> {
+        let d = self.shared.cfg.upstream_stall;
+        self.rt
+            .block_on(async { tokio::time::timeout(d, call).await })
+            .unwrap_or_else(|_| {
+                Err(tonic::Status::deadline_exceeded(format!(
+                    "nothing received for {} s",
+                    d.as_secs()
+                )))
+            })
+    }
+
+    fn sync_headers(&mut self) -> Result<(), String> {
+        if self.chain.is_none()
+            && let Some(store) = self.store.as_mut()
+        {
+            let t0 = Instant::now();
+            match store.load() {
+                Ok(Some(l)) => {
+                    let c = &l.chain;
+                    eprintln!(
+                        "[store] {} headers up to {} read from {} and verified again in {:.1} s{}",
+                        c.tip_height() - c.start_height() + 1,
+                        c.tip_height(),
+                        store.path().display(),
+                        t0.elapsed().as_secs_f64(),
+                        if l.dropped > 0 {
+                            format!("; {} damaged or partial records cut off", l.dropped)
+                        } else {
+                            String::new()
+                        }
+                    );
+                    self.chain = Some(l.chain);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("[store] {e}; headers will not be kept on disk");
+                    self.store = None;
+                }
+            }
+        }
+        let pool = &self.shared.peers;
+        pool.refill();
+        if self.chain.is_none() {
+            let cp = self.shared.cfg.checkpoint;
+            for _ in 0..pool.connected().max(1) {
+                let Some(mut p) = pool.take(Duration::from_secs(1)) else {
+                    break;
+                };
+                match bootstrap(&mut p, &cp) {
+                    Ok(c) => {
+                        eprintln!(
+                            "[sync] header chain bootstrapped from {} at checkpoint {}",
+                            p.addr, cp.height
+                        );
+                        pool.put(p);
+                        self.chain = Some(c);
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("[sync] bootstrap from {} failed: {e}", p.addr);
+                        pool.drop_peer(p);
+                    }
+                }
+            }
+        }
+        let chain = self
+            .chain
+            .as_mut()
+            .ok_or("no P2P peer could provide the checkpoint headers")?;
+        // turns, so that one slow peer does not set the pace of a long sync
+        let mut more = true;
+        while more {
+            more = false;
+            for _ in 0..pool.connected() {
+                let Some(mut p) = pool.take(Duration::from_secs(1)) else {
+                    break;
+                };
+                let t0 = Instant::now();
+                match sync_from_peer_for(&mut p, chain, HEADER_TURN) {
+                    Ok(r) => {
+                        more |= r.more;
+                        if r.added >= 1_000 {
+                            eprintln!(
+                                "[sync] {} headers from {} verified in {:.1} s",
+                                r.added,
+                                p.addr,
+                                t0.elapsed().as_secs_f64()
+                            );
+                        }
+                        if let Some((fork, old)) = r.reorg {
+                            eprintln!(
+                                "[sync] reorg from {}: fork at {fork}, old tip {old}, new tip {}",
+                                p.addr,
+                                chain.tip_height()
+                            );
+                        }
+                        if let Some((fork, n)) = r.unfinished_branch {
+                            eprintln!(
+                                "[sync] {} has another branch from {fork}, with less work than ours after {n} headers; the rest in the next round",
+                                p.addr
+                            );
+                        }
+                        if r.branch_limit {
+                            eprintln!(
+                                "[sync] WARNING: {} has another branch from {}, given up after {MAX_BRANCH_LEN} headers with less work than ours; its later headers were not looked at",
+                                p.addr,
+                                r.rejected_weaker_branch.unwrap_or_default()
+                            );
+                        }
+                        pool.put(p);
+                    }
+                    Err(e) => {
+                        eprintln!("[sync] peer {} dropped: {e}", p.addr);
+                        pool.drop_peer(p);
+                    }
+                }
+            }
+        }
+        if let Some(store) = self.store.as_mut()
+            && let Err(e) = store.save(chain)
+        {
+            eprintln!("[store] {e}");
+        }
+        let snapshot = Arc::new(chain.clone());
+        let start = self.start;
+        let mut v = self.shared.v.write().unwrap();
+        // Blocks a reorg replaced stop being served with the same write that publishes the new
+        // chain, so no full-block check pairs an old block with the new chain's header
+        // (`handle_reorg` drops them right after).
+        while let Some(c) = v.checked_tip {
+            let same = snapshot.get(c).is_some_and(|hd| {
+                hd.hash().as_slice() == v.blocks[(c - start) as usize].block.hash.as_slice()
+            });
+            if same {
+                break;
+            }
+            v.checked_tip = (c > start).then(|| c - 1);
+        }
+        v.chain = Some(snapshot);
+        Ok(())
+    }
+
+    /// Drops a stored block that failed the full-block check (and the blocks after it), so it
+    /// is fetched from upstream again instead of failing every request that covers it.
+    fn drop_bad_block(&mut self) -> Result<(), String> {
+        let start = self.start;
+        let bad = {
+            let mut v = self.shared.v.write().unwrap();
+            match v.bad_block.take() {
+                Some((h, cb))
+                    if h >= start
+                        && v.blocks
+                            .get((h - start) as usize)
+                            .is_some_and(|b| *b.block == cb) =>
+                {
+                    v.truncate(h - 1);
+                    Some(h)
+                }
+                _ => None,
+            }
+        };
+        let Some(h) = bad else { return Ok(()) };
+        eprintln!(
+            "[sync] block {h} failed the full-block check: dropped from {h} on, fetching it again"
+        );
+        self.forget_disk_blocks_from(h);
+        self.restore_history()
+    }
+
+    fn handle_reorg(&mut self) -> Result<(), String> {
+        let start = self.start;
+        let chain = self.chain.as_ref().unwrap();
+        let fork = {
+            let v = self.shared.v.read().unwrap();
+            let Some(tip) = v.store_tip() else {
+                return Ok(());
+            };
+            let same = |h: u32| {
+                chain.get(h).is_some_and(|hd| {
+                    hd.hash().as_slice() == v.blocks[(h - start) as usize].block.hash.as_slice()
+                })
+            };
+            if same(tip) {
+                return Ok(());
+            }
+            let mut h = tip;
+            while h >= start && !same(h) {
+                if h == start {
+                    break;
+                }
+                h -= 1;
+            }
+            if same(h) { h } else { start - 1 }
+        };
+        eprintln!("[sync] stored blocks replaced by a reorg above {fork}");
+        self.shared.v.write().unwrap().truncate(fork);
+        self.forget_disk_blocks_from(fork + 1);
+        self.restore_history()
+    }
+
+    /// Starts the note trees and the history from the upstream tree state at activation - 1.
+    fn ensure_history(&mut self) -> Result<(), String> {
+        if self.history.is_some() {
+            return Ok(());
+        }
+        let a = self.start;
+        // the copy in the block file gets exactly the checks an upstream answer gets
+        let (ts, src) = match self.disk_tree.take() {
+            Some(ts) => (ts, "data dir"),
+            None => {
+                let ts = self
+                    .wait_upstream(self.client.clone().get_tree_state(BlockId {
+                        height: (a - 1) as u64,
+                        hash: vec![],
+                    }))
+                    .map_err(|e| format!("upstream GetTreeState({}): {e}", a - 1))?
+                    .into_inner();
+                (ts, "upstream")
+            }
+        };
+        let chain = self.chain.as_ref().unwrap();
+        let parent = display_hex(chain.get(a).ok_or("activation header missing")?.prev_hash());
+        let checked = if ts.network != "main" || ts.height != (a - 1) as u64 || ts.hash != parent {
+            Err(format!(
+                "{src} TreeState at {} does not name the parent of the verified activation block (network {}, height {}, hash {})",
+                a - 1,
+                ts.network,
+                ts.height,
+                ts.hash
+            ))
+        } else {
+            EpochHistory::new_epoch(a, &ts.sapling_tree, &ts.orchard_tree, &ts.ironwood_tree)
+                .map_err(|e| format!("{src} TreeState at {}: {e}", a - 1))
+        };
+        let h = match checked {
+            Ok(h) => h,
+            Err(e) => {
+                if src == "data dir" {
+                    // its blocks were built on it: drop the whole file
+                    self.disk.clear();
+                    if let Some(bf) = self.block_file.as_mut()
+                        && let Err(e) = bf.clear()
+                    {
+                        eprintln!("[store] {e}");
+                    }
+                }
+                return Err(e);
+            }
+        };
+        self.marks = vec![h.mark()];
+        self.history = Some(h);
+        self.shared.v.write().unwrap().start_tree = Some(ts);
+        Ok(())
+    }
+
+    /// Records the frontiers after the last appended block (see `marks`).
+    fn push_mark(&mut self) {
+        let Some(h) = self.history.as_ref() else {
+            return;
+        };
+        let m = h.mark();
+        if self.marks.last().is_some_and(|l| l.height() >= m.height()) {
+            return;
+        }
+        self.marks.push(m);
+        if self.marks.len() > RECENT_MARKS {
+            let old = self.marks.len() - RECENT_MARKS;
+            let mut kept: Vec<TreeMark> = Vec::with_capacity(self.marks.len());
+            for m in self.marks.drain(..old) {
+                if kept
+                    .last()
+                    .is_none_or(|k| k.height() / MARK_SPACING != m.height() / MARK_SPACING)
+                {
+                    kept.push(m);
+                }
+            }
+            kept.append(&mut self.marks);
+            self.marks = kept;
+        }
+    }
+
+    /// Makes the history match the stored blocks again after blocks were dropped: restored
+    /// from the newest mark at or below the store tip, appending again only the commitments of
+    /// the blocks after it (the roots of earlier blocks are the stored ones, computed when they
+    /// were appended); rebuilt from the start when no mark fits or the restore fails. Either way
+    /// the result is the history of the stored blocks, which the next commitment check covers.
+    fn restore_history(&mut self) -> Result<(), String> {
+        let t0 = Instant::now();
+        let start = self.start;
+        let restored = {
+            let v = self.shared.v.read().unwrap();
+            let tip = v.store_tip().unwrap_or(start - 1);
+            self.marks.retain(|m| m.height() <= tip);
+            let es = if tip < start {
+                start
+            } else {
+                epoch_start(tip).max(start)
+            };
+            let chain = self.chain.as_ref().unwrap();
+            match self.marks.iter().rev().find(|m| m.height() + 1 >= es) {
+                Some(mark) if v.start_tree.is_some() => {
+                    let leaves: Vec<(u32, &BlockHeader, &CompactBlock, TreeRoots)> = (es..=tip)
+                        .map(|x| {
+                            let b = &v.blocks[(x - start) as usize];
+                            (x, chain.get(x).unwrap(), &*b.block, b.roots)
+                        })
+                        .collect();
+                    let from = mark.height();
+                    EpochHistory::restore(es, mark, &leaves)
+                        .map(|h| (h, from, tip))
+                        .map_err(|e| e.to_string())
+                }
+                _ => Err("no mark in this epoch".to_string()),
+            }
+        };
+        match restored {
+            Ok((h, from, tip)) => {
+                self.history = Some(h);
+                self.shared.v.write().unwrap().history_restores.0 += 1;
+                eprintln!(
+                    "[sync] history restored up to {tip} from the trees after {from} in {:.2} s",
+                    t0.elapsed().as_secs_f64()
+                );
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("[sync] history restore not possible ({e}); rebuilding from the start");
+                self.shared.v.write().unwrap().history_restores.1 += 1;
+                self.rebuild_history().map_err(|e| {
+                    // The stored blocks were appended once already, so this is not expected.
+                    // Blocks without a history must not stay: a new history would start below
+                    // them, fail the next check, and upstream would be blamed. Start over.
+                    self.shared.v.write().unwrap().truncate(start - 1);
+                    self.shared.v.write().unwrap().start_tree = None;
+                    self.disk.clear();
+                    self.disk_witness.clear();
+                    if let Some(bf) = self.block_file.as_mut()
+                        && let Err(e) = bf.clear()
+                    {
+                        eprintln!("[store] {e}");
+                    }
+                    format!("{e}; stored blocks and starting tree state dropped, starting over")
+                })
+            }
+        }
+    }
+
+    /// Rebuilds the history from the start tree and the stored blocks.
+    fn rebuild_history(&mut self) -> Result<(), String> {
+        // on any error below there is no history (the old one no longer fits the blocks)
+        self.history = None;
+        self.marks.clear();
+        let v = self.shared.v.read().unwrap();
+        let Some(ts) = v.start_tree.clone() else {
+            return Ok(());
+        };
+        let mut h = EpochHistory::new_epoch(
+            self.start,
+            &ts.sapling_tree,
+            &ts.orchard_tree,
+            &ts.ironwood_tree,
+        )
+        .map_err(|e| e.to_string())?;
+        let chain = self.chain.as_ref().unwrap();
+        let mut marks = vec![h.mark()];
+        let mut i = 0;
+        while i < v.blocks.len() {
+            let height = self.start + i as u32;
+            if h.at_epoch_end() {
+                // the boundary was checked when these blocks were first stored
+                h = h.next_epoch().map_err(|e| e.to_string())?;
+                marks = vec![h.mark()];
+            }
+            let branch = branch_id_at(height);
+            let mut refs: Vec<(u32, &BlockHeader, &CompactBlock)> = Vec::new();
+            while i < v.blocks.len() && refs.len() < 1000 {
+                let x = self.start + i as u32;
+                if branch_id_at(x) != branch {
+                    break;
+                }
+                refs.push((x, chain.get(x).unwrap(), &*v.blocks[i].block));
+                i += 1;
+            }
+            let (res, err) = h.append_many(&refs, verify_threads());
+            if let Some(e) = err {
+                let at = refs.get(res.len()).map_or(height, |r| r.0);
+                return Err(format!("rebuild at {at}: {e}"));
+            }
+            marks.push(h.mark());
+        }
+        drop(v);
+        self.history = Some(h);
+        for m in marks {
+            self.marks.push(m);
+        }
+        Ok(())
+    }
+
+    /// Compares the first block of the range with its full block from a peer. Needed before
+    /// anything is served, with or without `full_block_check`: the history fixes the trees
+    /// after each block, and with them every block's note commitments, except where the first
+    /// block's begin. A starting tree that already ends with the first commitment of that
+    /// block, and the block without it, give the same trees from there on.
+    ///
+    /// `Ok(Err)`: the block differs (the compared fields are bound by the txids, so that is
+    /// not the peer's doing). `Err`: no peer delivered the full block.
+    fn check_first_block(&self) -> Result<zwitness_core::error::Result<()>, String> {
+        let h = self.start;
+        let cb = {
+            let v = self.shared.v.read().unwrap();
+            let b = v.blocks.first().ok_or("no first block stored")?;
+            if b.full_checked {
+                return Ok(Ok(())); // by its witness from the data dir
+            }
+            b.block.clone()
+        };
+        let header = self
+            .chain
+            .as_ref()
+            .and_then(|c| c.get_arc(h))
+            .ok_or("no header of the first block")?;
+        let mut tried: Vec<SocketAddr> = Vec::new();
+        let mut last = String::from("no P2P peer available");
+        for _ in 0..COMMITMENT_PEERS.max(self.shared.cfg.target_peers) {
+            let Some(mut p) = self
+                .shared
+                .peers
+                .take_except(&tried, Duration::from_secs(30))
+            else {
+                break;
+            };
+            tried.push(p.addr);
+            let full = p
+                .get_blocks(&[header.hash()])
+                .and_then(|mut r| parse_full_block(&r.remove(0), h))
+                .and_then(|fb| fb.verify_against(&header).map(|_| fb));
+            match full {
+                Ok(fb) => {
+                    self.shared.peers.put(p);
+                    return Ok(compare_compact(&cb, &fb));
+                }
+                Err(e) => {
+                    last = format!("peer {}: full block {h}: {e}", p.addr);
+                    self.shared.peers.drop_peer(p);
+                }
+            }
+        }
+        Err(format!("first block {h} not compared yet: {last}"))
+    }
+
+    /// Checks the header right after the last stored block against the history (and, before
+    /// anything is served, the first block: [`Self::check_first_block`]).
+    fn check_commitments(&mut self) -> Result<(), String> {
+        let chain = self.chain.as_ref().unwrap();
+        let (tip, checked) = {
+            let v = self.shared.v.read().unwrap();
+            (v.store_tip(), v.checked_tip)
+        };
+        let Some(tip) = tip else { return Ok(()) };
+        if checked == Some(tip) {
+            return Ok(());
+        }
+        let Some(next) = chain.get(tip + 1) else {
+            return Ok(());
+        }; // wait for the next header
+        let hash = next.hash();
+        let history = self.history.as_ref().ok_or("history not started")?;
+        // The authDataRoot comes from a peer's copy of block tip + 1, and v5+ txids do not
+        // cover auth data (signatures, proofs, scripts): a peer can send the right header and
+        // txids with altered auth data. So a copy that makes the check pass settles it (no
+        // peer can fake that: it takes a hashBlockCommitments preimage). A failing copy may be
+        // such a forgery, so the stored blocks count as wrong only when the copy of every
+        // connected peer fails (the "at least one honest peer" assumption of the header
+        // sync), from at least two peers, or from the only connected one. Peers whose copy
+        // fails while another peer's passes are dropped.
+        let attempts = COMMITMENT_PEERS.max(self.shared.cfg.target_peers);
+        let mut tried: Vec<SocketAddr> = Vec::new();
+        let mut failed: Vec<Peer> = Vec::new();
+        let mut last = String::from("no P2P peer available");
+        let mut last_err = None;
+        let mut passed = false;
+        for _ in 0..attempts {
+            let Some(mut p) = self
+                .shared
+                .peers
+                .take_except(&tried, Duration::from_secs(30))
+            else {
+                break;
+            };
+            tried.push(p.addr);
+            let adr = p
+                .get_blocks(&[hash])
+                .and_then(|mut r| parse_full_block(&r.remove(0), tip + 1))
+                .and_then(|fb| fb.verify_against(next).map(|_| fb))
+                .and_then(|fb| fb.auth_data_root());
+            match adr.map(|adr| history.check_next_header(next, adr)) {
+                Err(e) => {
+                    last = format!("peer {}: full block {}: {e}", p.addr, tip + 1);
+                    self.shared.peers.drop_peer(p);
+                }
+                Ok(Ok(())) => {
+                    self.shared.peers.put(p);
+                    passed = true;
+                    break;
+                }
+                Ok(Err(e)) => {
+                    last = format!("peer {}: {e}", p.addr);
+                    last_err = Some(e);
+                    failed.push(p);
+                }
+            }
+            // peers held here must keep answering pings (Zebra closes a connection after 20 s)
+            failed = self.shared.peers.service_held(failed);
+        }
+        let connected = self.shared.peers.connected();
+        let verdict = if passed {
+            Some(Ok(()))
+        } else if !failed.is_empty()
+            && failed.len() >= connected
+            && (failed.len() >= 2 || connected <= 1)
+        {
+            Some(Err(if connected <= 1 {
+                zwitness_core::Error::Mismatch {
+                    height: tip + 1,
+                    what: "hashBlockCommitments (note trees or history tree differ; one peer only)",
+                }
+            } else {
+                last_err.expect("every failing copy sets it")
+            }))
+        } else {
+            None
+        };
+        let n_failed = failed.len();
+        for p in failed {
+            if passed {
+                eprintln!(
+                    "[sync] peer {} sent block {} with auth data that fails the commitment check another peer's copy passes; dropped",
+                    p.addr,
+                    tip + 1
+                );
+                self.shared.peers.drop_peer(p);
+            } else {
+                self.shared.peers.put(p);
+            }
+        }
+        let Some(verdict) = verdict else {
+            return Err(format!(
+                "commitment check of block {} not settled (no copy passed; {n_failed} of {connected} connected peers sent one that fails): {last}",
+                tip + 1
+            ));
+        };
+        let (verdict, what) = match verdict {
+            Ok(()) if checked.is_none() => (
+                self.check_first_block()?,
+                format!("do not fit the P2P full block {}", self.start),
+            ),
+            v => (
+                v,
+                format!(
+                    "do not give the commitments in block {} as every connected peer ({n_failed}) sent it",
+                    tip + 1
+                ),
+            ),
+        };
+        match verdict {
+            Ok(()) => {
+                self.shared.v.write().unwrap().checked_tip = Some(tip);
+                Ok(())
+            }
+            Err(e) => {
+                let back = checked.unwrap_or(self.start - 1);
+                {
+                    let mut v = self.shared.v.write().unwrap();
+                    v.commitment_rejections += 1;
+                    v.truncate(back);
+                    if checked.is_none() {
+                        v.start_tree = None;
+                        v.start_rejections += 1;
+                    }
+                }
+                // the same blocks (and tree state) may sit in the block file
+                self.forget_disk_blocks_from(back + 1);
+                if checked.is_none() {
+                    if let Some(bf) = self.block_file.as_mut()
+                        && let Err(e) = bf.clear()
+                    {
+                        eprintln!("[store] {e}");
+                    }
+                    self.history = None;
+                    self.marks.clear();
+                } else {
+                    self.restore_history()?;
+                }
+                Err(format!(
+                    "UPSTREAM DATA REJECTED: {e}. Blocks {}..={tip} (from upstream or the data dir), or the starting tree state, {what}; dropped, serving stays at {checked:?}",
+                    back + 1
+                ))
+            }
+        }
+    }
+
+    /// Fetches, verifies and stores new compact blocks up to the upstream tip or the block below
+    /// the newest header, whichever is lower.
+    /// Blocks read from the block file come first and get exactly the same checks.
+    fn fetch_blocks(&mut self) -> Result<(), String> {
+        if !self.disk.is_empty() {
+            self.store_from_disk()?;
+        }
+        let mut client = self.client.clone();
+        let latest = self
+            .wait_upstream(client.get_latest_block(ChainSpec {}))
+            .map_err(|e| format!("upstream GetLatestBlock: {e}"))?
+            .into_inner();
+        let info = self
+            .wait_upstream(client.get_lightd_info(Empty {}))
+            .map_err(|e| format!("upstream GetLightdInfo: {e}"))?
+            .into_inner();
+        if info.chain_name != "main" {
+            return Err(format!(
+                "upstream serves chain {:?}, not mainnet",
+                info.chain_name
+            ));
+        }
+        let header_tip = self.chain.as_ref().unwrap().tip_height();
+        // Blocks come from upstream only: when it lags, the proxy stays at its last verified
+        // block (GetLightdInfo shows the header tip as the estimated height).
+        let behind = header_tip.saturating_sub(latest.height as u32);
+        if (behind >= UPSTREAM_LAG_NOTE) != self.upstream_behind {
+            self.upstream_behind = !self.upstream_behind;
+            if self.upstream_behind {
+                eprintln!(
+                    "[sync] upstream tip {} is {behind} blocks behind the P2P header tip {header_tip}; blocks above it wait for upstream",
+                    latest.height
+                );
+            } else {
+                eprintln!("[sync] upstream caught up with the P2P header tip {header_tip}");
+            }
+        }
+        // The newest block waits for the header after it, which commits to it. Stored now, it
+        // would also hold up the blocks below it: the check covers the last stored block.
+        let target = (latest.height as u32).min(header_tip - 1);
+        let next = self
+            .shared
+            .v
+            .read()
+            .unwrap()
+            .store_tip()
+            .map_or(self.start, |t| t + 1);
+        if target < next {
+            return Ok(());
+        }
+        let mut pools = vec![1, 2, 3, 4];
+        if info.pq_compact_support {
+            pools.push(5);
+        }
+        let mut h = next;
+        let mut t = Timing::default();
+        while h <= target {
+            let end = (h + 999).min(target);
+            let range = BlockRange {
+                start: Some(BlockId {
+                    height: h as u64,
+                    hash: vec![],
+                }),
+                end: Some(BlockId {
+                    height: end as u64,
+                    hash: vec![],
+                }),
+                pool_types: pools.clone(),
+            };
+            // Read at most the blocks asked for, and store them whenever STREAM_BATCH_BYTES
+            // have arrived: a misbehaving upstream cannot make the proxy hold more than that.
+            let first = h;
+            let up_err =
+                move |e: tonic::Status| format!("upstream GetBlockRange({first}..={end}): {e}");
+            let t0 = Instant::now();
+            let mut s = self
+                .wait_upstream(client.get_block_range(range))
+                .map_err(up_err)?
+                .into_inner();
+            t.download += t0.elapsed();
+            loop {
+                let t0 = Instant::now();
+                let mut queue: VecDeque<CompactBlock> = VecDeque::new();
+                let mut bytes = 0;
+                let mut ended = false;
+                let mut slow = false;
+                // one limit for the whole batch, not per message: an upstream that sends a
+                // block now and then must not keep the headers and the checks waiting
+                let until = tokio::time::Instant::now() + self.shared.cfg.upstream_stall;
+                while h + (queue.len() as u32) <= end && bytes < STREAM_BATCH_BYTES {
+                    let next = self
+                        .rt
+                        .block_on(async { tokio::time::timeout_at(until, s.message()).await });
+                    let Ok(next) = next else {
+                        slow = true;
+                        break;
+                    };
+                    match next.map_err(up_err)? {
+                        Some(b) => {
+                            bytes += prost::Message::encoded_len(&b);
+                            queue.push_back(b);
+                        }
+                        None => {
+                            ended = true;
+                            break;
+                        }
+                    }
+                }
+                t.download += t0.elapsed();
+                self.store_queue(&mut h, end, &mut queue, Source::Upstream, &mut t)
+                    .map_err(|s| match s {
+                        StoreStop::Rejected(m) | StoreStop::Other(m) => m,
+                    })?;
+                if slow && h <= end {
+                    return Err(format!(
+                        "upstream GetBlockRange({first}..={end}) is slow: at {h} after {} s; the rest in the next round",
+                        self.shared.cfg.upstream_stall.as_secs()
+                    ));
+                }
+                if ended || h > end {
+                    break;
+                }
+            }
+            if h <= end {
+                return Err(format!(
+                    "upstream GetBlockRange stopped early at {h} (asked up to {end})"
+                ));
+            }
+            if t.blocks >= 20_000 || (h > target && t.blocks >= 1_000) {
+                eprintln!(
+                    "[sync] stored up to {}: {} blocks, upstream download {:.1} s, block checks {:.1} s, trees and history {:.1} s",
+                    h - 1,
+                    t.blocks,
+                    t.download.as_secs_f64(),
+                    t.verify.as_secs_f64(),
+                    t.append.as_secs_f64()
+                );
+                t = Timing::default();
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks and stores the blocks read from the block file, in pieces of 1000, with the
+    /// same code as blocks from upstream. A block that fails a check is cut from the file with
+    /// everything after it; those heights then come from upstream.
+    fn store_from_disk(&mut self) -> Result<(), String> {
+        let t_all = *self.disk_progress.1.get_or_insert_with(Instant::now);
+        let mut t = Timing::default();
+        loop {
+            let next = self
+                .shared
+                .v
+                .read()
+                .unwrap()
+                .store_tip()
+                .map_or(self.start, |t| t + 1);
+            let Some(first) = self.disk.front() else {
+                break;
+            };
+            if first.height != next as u64 {
+                // the queue no longer continues the stored blocks (a reorg or a failed check
+                // dropped some); the rest comes from upstream
+                self.disk.clear();
+                self.disk_witness.clear();
+                break;
+            }
+            // only heights below the newest header can be checked (see `fetch_blocks`)
+            let room = self
+                .chain
+                .as_ref()
+                .unwrap()
+                .tip_height()
+                .saturating_sub(next);
+            let take = self.disk.len().min(1_000).min(room as usize);
+            if take == 0 {
+                self.disk.clear();
+                self.disk_witness.clear();
+                break;
+            }
+            let mut piece: VecDeque<CompactBlock> = self.disk.drain(..take).collect();
+            let end = next + take as u32 - 1;
+            let mut h = next;
+            let r = self.store_queue(&mut h, end, &mut piece, Source::Disk, &mut t);
+            self.disk_progress.0 += (h - next) as u64;
+            match r {
+                Ok(()) => {}
+                Err(StoreStop::Rejected(m)) => {
+                    self.forget_disk_blocks_from(h);
+                    return Err(format!("{m}; from here on blocks come from upstream"));
+                }
+                Err(StoreStop::Other(m)) => {
+                    // try the rest again next round
+                    while let Some(b) = piece.pop_back() {
+                        self.disk.push_front(b);
+                    }
+                    return Err(m);
+                }
+            }
+            if t.blocks >= 20_000 || (self.disk.is_empty() && t.blocks >= 1_000) {
+                eprintln!(
+                    "[store] checked again up to {}: {} blocks from the data dir, block checks {:.1} s, trees and history {:.1} s",
+                    h - 1,
+                    t.blocks,
+                    t.verify.as_secs_f64(),
+                    t.append.as_secs_f64()
+                );
+                t = Timing::default();
+            }
+        }
+        let (stored, _) = std::mem::take(&mut self.disk_progress);
+        if stored > 0 {
+            let (used, failed) = std::mem::take(&mut self.witness_used);
+            eprintln!(
+                "[store] {stored} blocks from the data dir checked and stored in {:.1} s; {used} of them full-block checked by their witness{}",
+                t_all.elapsed().as_secs_f64(),
+                if failed > 0 {
+                    format!(" ({failed} witnesses did not fit their block)")
+                } else {
+                    String::new()
+                }
+            );
+        }
+        if self.disk.is_empty() {
+            self.disk_witness = HashMap::new();
+        }
+        Ok(())
+    }
+
+    /// Checks the blocks in `queue` against their headers (heights `*h..=end`), appends them
+    /// to the note trees and the history, and stores them. Stops at the first block that fails;
+    /// the blocks before it are stored and `*h` is left at the failing height. Blocks still in
+    /// `queue` afterwards were not stored.
+    fn store_queue(
+        &mut self,
+        h: &mut u32,
+        end: u32,
+        queue: &mut VecDeque<CompactBlock>,
+        src: Source,
+        t: &mut Timing,
+    ) -> Result<(), StoreStop> {
+        let more = |h: u32| match src {
+            Source::Upstream => format!("upstream sent more blocks than asked for ({h}..={end})"),
+            Source::Disk => format!("more data dir blocks than heights ({h}..={end})"),
+        };
+        let mut batch = Vec::with_capacity(queue.len());
+        let mut failure = None;
+        let mut tree_suspect = false;
+        while !queue.is_empty() && failure.is_none() {
+            if *h > end {
+                failure = Some(more(*h));
+                break;
+            }
+            if self.history.as_ref().unwrap().at_epoch_end() {
+                // Block h activates a network upgrade and commits to the whole epoch that
+                // ends at h - 1 (zips#1420): store what we have, check that commitment with
+                // the ending epoch's history, and only then start the next epoch.
+                {
+                    let mut v = self.shared.v.write().unwrap();
+                    for b in batch.drain(..) {
+                        v.push(b);
+                    }
+                }
+                self.check_commitments().map_err(StoreStop::Other)?;
+                if self.shared.v.read().unwrap().checked_tip != Some(*h - 1) {
+                    return Err(StoreStop::Other(format!(
+                        "epoch ending at {} is not checked yet",
+                        *h - 1
+                    )));
+                }
+                let next = self
+                    .history
+                    .as_ref()
+                    .unwrap()
+                    .next_epoch()
+                    .map_err(|e| StoreStop::Other(e.to_string()))?;
+                eprintln!(
+                    "[sync] epoch ending at {} matches the commitment in activation block {}; next epoch starts",
+                    *h - 1,
+                    *h
+                );
+                self.marks = vec![next.mark()];
+                self.history = Some(next);
+            }
+            // The blocks of this epoch: each is checked against its header, then they are
+            // added to the trees and the history together (roots on several threads).
+            let branch = branch_id_at(*h);
+            let t1 = Instant::now();
+            let mut run: Vec<CheckedBlock> = Vec::new();
+            let mut bad = None;
+            while let Some(cb) = queue.pop_front() {
+                let x = *h + run.len() as u32;
+                if x > end {
+                    bad = Some(more(*h));
+                    break;
+                }
+                if branch_id_at(x) != branch {
+                    queue.push_front(cb);
+                    break;
+                }
+                let header = self.chain.as_ref().unwrap().get_arc(x).unwrap();
+                match verify_compact_block(&cb, &header, x) {
+                    Ok(txids) => run.push((x, header, cb, txids)),
+                    Err(e) => {
+                        bad = Some(format!("{} at {x}: {e}", src.rejected()));
+                        break;
+                    }
+                }
+            }
+            t.verify += t1.elapsed();
+            let t2 = Instant::now();
+            let refs: Vec<(u32, &BlockHeader, &CompactBlock)> = run
+                .iter()
+                .map(|(x, hd, cb, _)| (*x, hd.as_ref(), cb))
+                .collect();
+            let (res, err) = self
+                .history
+                .as_mut()
+                .unwrap()
+                .append_many(&refs, verify_threads());
+            drop(refs);
+            t.append += t2.elapsed();
+            if err.is_none() && !res.is_empty() {
+                self.push_mark();
+            }
+            for ((x, _, cb, txids), r) in run.into_iter().zip(res) {
+                // A block from the data dir whose witness reproduces every txid from its
+                // compact fields: the same fields `compare_compact` checks are bound by the
+                // txids, which `verify_compact_block` tied to the header.
+                let by_witness = src == Source::Disk
+                    && self.disk_witness.remove(&x).is_some_and(|w| {
+                        let ok = check_block_witness(&cb, x, &w).is_ok();
+                        if ok {
+                            self.witness_used.0 += 1;
+                        } else {
+                            self.witness_used.1 += 1;
+                        }
+                        ok
+                    });
+                batch.push(StoredBlock {
+                    block: Arc::new(cb),
+                    txids,
+                    roots: r.roots,
+                    sizes: (r.sizes.0 as u32, r.sizes.1 as u32, r.sizes.2 as u32),
+                    full_checked: by_witness,
+                    subtrees: r.completed,
+                });
+                t.blocks += 1;
+                *h = x + 1;
+            }
+            if let Some(e) = err {
+                failure = Some(format!("{} at {}: {e}", src.rejected(), *h));
+                // the trees may be ahead of the history: rebuild after storing the batch
+                self.history = None;
+                // the first block does not fit the starting tree state: the tree state is as
+                // suspect as the block
+                tree_suspect = *h == self.start;
+            } else if bad.is_some() {
+                failure = bad;
+            }
+        }
+        {
+            let mut v = self.shared.v.write().unwrap();
+            for b in batch {
+                v.push(b);
+            }
+        }
+        if let Some(f) = failure {
+            if tree_suspect {
+                // Nothing is stored yet. Start again from a fresh tree state from upstream in
+                // the next round (a copy in the block file goes with its blocks).
+                {
+                    let mut v = self.shared.v.write().unwrap();
+                    v.start_tree = None;
+                    v.start_rejections += 1;
+                }
+                self.marks.clear();
+                self.disk.clear();
+                self.disk_witness.clear();
+                if let Some(bf) = self.block_file.as_mut()
+                    && let Err(e) = bf.clear()
+                {
+                    eprintln!("[store] {e}");
+                }
+                return Err(StoreStop::Rejected(format!(
+                    "{f}; the starting tree state is dropped too"
+                )));
+            }
+            if self.history.is_none() {
+                self.restore_history().map_err(StoreStop::Other)?;
+            }
+            return Err(StoreStop::Rejected(f));
+        }
+        Ok(())
+    }
+}
+
+/// Where the time of storing blocks goes (logged during the first sync).
+#[derive(Default)]
+struct Timing {
+    download: Duration,
+    verify: Duration,
+    append: Duration,
+    blocks: u64,
+}
+
+/// A compact block that passed `verify_compact_block`: height, header, block, txids.
+type CheckedBlock = (u32, Arc<BlockHeader>, CompactBlock, Vec<[u8; 32]>);
