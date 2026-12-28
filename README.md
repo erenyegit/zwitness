@@ -23,7 +23,7 @@ on. The server itself needs no changes.
 ## How it works
 
 ```mermaid
-flowchart LR
+flowchart TD
     W["Light wallet"]
     Z["<b>zwitness</b><br/>on your machine"]
     L["lightwalletd server"]
@@ -34,15 +34,17 @@ flowchart LR
 ```
 
 1. **Headers.** Starting from a checkpoint in the source code, zwitness verifies every
-   header and follows the chain with the most work among those its peers offer.
+   header and follows the chain with the most work among those its peers offer, within the
+   supported fork limits and peer assumptions described in [SCOPE.txt](SCOPE.txt).
 2. **Blocks.** Each compact block must agree with its header: the transaction list, and
-   the note commitments, which are the on-chain records of shielded funds. The other
-   fields a wallet reads are compared with the full block from a peer.
+   the note commitments, which are the on-chain records of shielded funds. The remaining
+   supported compact-block fields are checked against full-block data or stored digest
+   witnesses.
 3. **Mismatches.** A block that fails a check is not served.
 4. **Restarts.** Verified data can be kept on disk. It is checked again each time
    zwitness starts.
 
-[SCOPE.txt](SCOPE.txt) describes the checks and lists which wallet requests are supported.
+SCOPE.txt also describes each check and lists which wallet requests are supported.
 
 ## Who it is for
 
