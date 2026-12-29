@@ -86,9 +86,9 @@ TESTS
     cargo +1.100.1 clippy --workspace --all-targets --locked -- -D warnings
     cargo +1.91.0 clippy --workspace --all-targets --locked -- -D warnings
     RUSTDOCFLAGS="-D warnings" cargo +1.100.1 doc --workspace --no-deps --locked
-Expected: exit code 0 for each, 156 tests passed and 1 ignored. The ignored one, measure_load, prints
-what many requests at once cost. The tests need no network: they use recorded
-mainnet blocks and fake peers and servers. Use a separate CARGO_TARGET_DIR for each copy of the
+Expected: exit code 0 for each, no failed test and 1 ignored; EVIDENCE.txt has the number of tests. The
+ignored one, measure_load, prints what many requests at once cost. The tests need no network: they use
+recorded mainnet blocks and fake peers and servers. Use a separate CARGO_TARGET_DIR for each copy of the
 source you compare.
 
 The same checks are in .github/workflows/checks.yml.
