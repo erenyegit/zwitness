@@ -6,7 +6,7 @@ zcash/lightwallet-protocol, commit d55cc638, MIT. Their licence text is zwitness
 and must stay with them. The project's own MIT licence is the LICENSE file at the top level.
 
 RUST CRATES (downloaded by cargo, not in this source)
-198 crates are used at run time (Cargo.lock, Linux x86_64). By their own metadata:
+187 crates are used at run time (cargo tree -e normal, Linux x86_64). By their own metadata:
   MIT and/or Apache-2.0, or a choice that includes one of them   most
   Apache-2.0 only    prost, prost-derive, sync_wrapper, zcash_script, zpq-blake2-160
   CC0-1.0            secp256k1, secp256k1-sys, bounded-vec
@@ -19,9 +19,11 @@ such notice file is included here. This is a list, not legal advice.
 
 ORIGIN OF THE CODE
 Constants, limits and the DNS seeder list were taken from or checked against Zebra, zcashd and the
-ZIPs, and comments name the place. Some address test vectors come from Zebra's tests and ZIP 320. A
-text search found no copied files or notices from the projects in PRIOR-WORK.txt. A text search does
-not prove where code comes from, and no similarity analysis was made.
+ZIPs, and comments name the place. Some address test vectors come from Zebra's tests, ZIP 320 and the
+open draft of the light client protocol for post-quantum addresses (zcash/zips, pull request 1530,
+commit 2fa3f0f5, MIT). A text search found no copied files or notices from the projects in
+PRIOR-WORK.txt. A text search does not prove where code comes from, and no similarity analysis was
+made.
 
 TEST DATA (zwitness-core/tests/fixtures)
 Public Zcash mainnet data recorded on 2026-12-26, the files with 3684988 and 3684989 on 2026-12-29. No

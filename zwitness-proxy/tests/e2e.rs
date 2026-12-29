@@ -443,6 +443,11 @@ enum Mode {
     UtxoWrongLabel,
     /// lists the UTXO twice
     UtxoTwice,
+    /// lists no UTXO
+    UtxoNone,
+    /// lists an unspent post-quantum output of [`PQ_ADDR`], or for a request without that address
+    /// the UTXO marked as a post-quantum one
+    UtxoPq,
     /// address history: ignores the end of the range
     TaddrIgnoreEnd,
     /// address history: adds this transaction at the end
@@ -520,6 +525,8 @@ struct Valve {
     tip: AtomicU32,
     /// block ranges ended early so far
     cut: AtomicUsize,
+    /// UTXO requests so far, in any mode
+    utxo_calls: AtomicUsize,
 }
 
 impl Default for Valve {
@@ -528,6 +535,7 @@ impl Default for Valve {
             upto: u32::MAX.into(),
             tip: UP_TIP.into(),
             cut: AtomicUsize::new(0),
+            utxo_calls: AtomicUsize::new(0),
         }
     }
 }
@@ -897,8 +905,9 @@ impl CompactTxStreamer for FakeUp {
     }
     async fn get_address_utxos(
         &self,
-        _: Request<GetAddressUtxosArg>,
+        r: Request<GetAddressUtxosArg>,
     ) -> Result<Response<GetAddressUtxosReplyList>, Status> {
+        self.valve.utxo_calls.fetch_add(1, SeqCst);
         let (h, txid, index, out) = utxo();
         let u = GetAddressUtxosReply {
             address: if self.mode == Mode::UtxoWrongLabel {
@@ -913,7 +922,27 @@ impl CompactTxStreamer for FakeUp {
             height: h as u64,
             pq: None,
         };
-        let mut address_utxos = vec![u.clone()];
+        let mut address_utxos = match self.mode {
+            Mode::UtxoNone => vec![],
+            Mode::UtxoPq => {
+                let pq = Some(PqOutputData {
+                    format: 0,
+                    scheme: 1,
+                    commitment: hex::decode(PQ_COMMITMENT).unwrap(),
+                });
+                vec![if r.into_inner().addresses.iter().any(|a| a == PQ_ADDR) {
+                    GetAddressUtxosReply {
+                        address: PQ_ADDR.into(),
+                        script: vec![],
+                        pq,
+                        ..u.clone()
+                    }
+                } else {
+                    GetAddressUtxosReply { pq, ..u.clone() }
+                }]
+            }
+            _ => vec![u.clone()],
+        };
         if self.mode == Mode::UtxoTwice {
             address_utxos.push(u.clone());
         }
@@ -931,6 +960,7 @@ impl CompactTxStreamer for FakeUp {
         &self,
         _: Request<GetAddressUtxosArg>,
     ) -> Result<Response<Self::GetAddressUtxosStreamStream>, Status> {
+        self.valve.utxo_calls.fetch_add(1, SeqCst);
         nope()
     }
     async fn get_lightd_info(&self, _: Request<Empty>) -> Result<Response<LightdInfo>, Status> {
@@ -2752,6 +2782,121 @@ async fn utxo_answers_are_bound_to_the_request() {
         w.get_address_utxos(arg(&[&a], 0, 1)).await.unwrap_err(),
         "maxEntries",
     );
+}
+
+/// Mainnet post-quantum lookup addresses from the test vectors of the draft light client ZIP
+/// (zcash/zips pull request 1530, commit 2fa3f0f5, MIT): an address, the same one with an expiry
+/// height, and one of another signature scheme (255).
+const PQ_ADDR: &str =
+    "tu1xutrwp58eyuhxztt0ek2vhlpna77cnrwuapna83lrhsmxcfrs58zzy89t2sk0c0d2t2est09d8neuh864u0adx2g";
+const PQ_ADDR_EXPIRY: &str = "tu1spvls8weghwmln9qn7j5wfum72w7ptww40wwgvfrt02gwlj6kh8x9n4mlyywf9zd3q0uh9uaqg4hejn9fatwuvpmr54qaqzult";
+const PQ_ADDR_SCHEME_255: &str =
+    "tu1m35t0v5fz7vsu0tzlcd0mgfh6y44lfxf86xey96lm2tsaj9d5qlrnvq2mtc4y2gdhs9z4ufpupckn7ezev93nsen";
+const PQ_COMMITMENT: &str = "17dd8d3d7131697cd5ed50ee385fa59086385a1ae1297a4c4f90edd7b0608ac2";
+/// The receiver of `PQ_ADDR` on Testnet, and together with an Orchard receiver.
+const PQ_ADDR_TESTNET: &str = "tutest12qh6pvgs62udvmgmlfv782s00v5zgjdn8zezxnmeslhwcew2k4xkfac3gtvrpdvs948m9njpyn09lx5w7c5c2tka";
+const PQ_ADDR_ORCHARD: &str = "tu18rdd96dqsvt5g4nycvnja9c7sqrxcyytf73cr9u37m6wetnpph9q7gzl6mgvrmp6ne5t9r3069hk4runwr4gzsmc6pzraftkwxuk6n9szxf7dghwq656j0veqw0akagz8wkzfmvdgcj35nxx8varc8qcac9vh2md";
+
+/// Whether an address can be answered for does not depend on what upstream says: a valid
+/// post-quantum address, alone or among others, is refused as unsupported, a broken one or one
+/// of another network as invalid, by both UTXO calls and without asking upstream. An empty list
+/// from upstream must not become "no unspent outputs".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn utxo_requests_with_addresses_that_cannot_be_answered_are_refused() {
+    let t = utxo_address();
+    let upper = PQ_ADDR.to_uppercase();
+    let one_upper = PQ_ADDR.replacen('t', "T", 1);
+    let other_letter = PQ_ADDR.replace("tu1x", "tu1q");
+    let (space, long) = (format!("{PQ_ADDR} "), format!("tu1{}", "q".repeat(300)));
+    let bad_t = OTHER_ADDR.replace("t1V", "t1W");
+    let mut cases: Vec<(Vec<&str>, Code)> = vec![
+        (vec![PQ_ADDR], Code::Unimplemented),
+        (vec![&upper], Code::Unimplemented),
+        (vec![PQ_ADDR_EXPIRY], Code::Unimplemented),
+        (vec![PQ_ADDR_SCHEME_255], Code::Unimplemented),
+        (vec![&t, PQ_ADDR], Code::Unimplemented),
+        (vec![PQ_ADDR, &t], Code::Unimplemented),
+    ];
+    for bad in [
+        &one_upper,
+        &other_letter,
+        &space,
+        &long,
+        PQ_ADDR_TESTNET,
+        PQ_ADDR_ORCHARD,
+        // Testnet t-address (zebra-chain `pubkey_testnet`), a wrong checksum, no address
+        "tmTc6trRhbv96kGfA99i7vrFwb5p7BVFwc3",
+        &bad_t,
+        "",
+    ] {
+        cases.push((vec![bad], Code::InvalidArgument));
+        cases.push((vec![&t, bad], Code::InvalidArgument));
+        cases.push((vec![PQ_ADDR, bad], Code::InvalidArgument));
+    }
+    let mut wrong = Vec::new();
+    for mode in [Mode::UtxoNone, Mode::UtxoPq, Mode::Honest] {
+        let valve: Arc<Valve> = Arc::default();
+        let (mut w, _, _) = start_peers_valve(
+            mode,
+            &[PeerKind::Honest],
+            64,
+            None,
+            Box::new(SystemClock::default()),
+            valve.clone(),
+            |_| {},
+        )
+        .await;
+        wait_tip(&mut w, UP_TIP).await;
+        for (addresses, code) in &cases {
+            let arg = GetAddressUtxosArg {
+                addresses: addresses.iter().map(|a| a.to_string()).collect(),
+                ..Default::default()
+            };
+            let one = w.get_address_utxos(arg.clone()).await;
+            let one = one.map(|l| l.into_inner().address_utxos.len());
+            let stream = async {
+                let mut s = w.get_address_utxos_stream(arg).await?.into_inner();
+                let mut n = 0;
+                while s.message().await?.is_some() {
+                    n += 1;
+                }
+                Ok::<usize, Status>(n)
+            };
+            for (call, r) in [("list", one), ("stream", stream.await)] {
+                if r.as_ref().err().map(Status::code) != Some(*code) {
+                    let got = r.map_err(|e| e.code());
+                    wrong.push(format!(
+                        "{mode:?} {call} {addresses:?}: {got:?}, not {code:?}"
+                    ));
+                }
+            }
+        }
+        let asked = valve.utxo_calls.load(SeqCst);
+        if asked > 0 {
+            wrong.push(format!("{mode:?}: upstream asked {asked} times"));
+        }
+
+        // t1 and t3 addresses are asked for and answered as before
+        let t3 = "t3Vz22vK5z2LcKEdg16Yv4FFneEL1zg9ojd";
+        let arg = GetAddressUtxosArg {
+            addresses: vec![t.clone(), t3.into()],
+            ..Default::default()
+        };
+        let n = w.get_address_utxos(arg).await;
+        let n = n.map(|l| l.into_inner().address_utxos.len());
+        let n = n.map_err(|e| e.code());
+        let want = match mode {
+            Mode::UtxoNone => Ok(0),
+            Mode::Honest => Ok(1),
+            // marked as an output that no t1 or t3 address can have
+            _ => Err(Code::DataLoss),
+        };
+        if n != want {
+            wrong.push(format!("{mode:?} t1 and t3: {n:?}, not {want:?}"));
+        }
+        assert_eq!(valve.utxo_calls.load(SeqCst), asked + 1, "{mode:?}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// GetLightdInfo: the served tip as the block height, the P2P header tip as the estimate.

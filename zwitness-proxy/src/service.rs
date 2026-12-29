@@ -436,6 +436,7 @@ impl ProxyService {
         client: Client,
         arg: GetAddressUtxosArg,
     ) -> Result<Vec<GetAddressUtxosReply>, Status> {
+        utxo_addresses_supported(&arg.addresses)?;
         let tip = self.newest()?;
         let start = self.start();
         let (addresses, min_height, max_entries) =
@@ -452,16 +453,13 @@ impl ProxyService {
         let mut seen = HashSet::new();
         let mut heights: Vec<u32> = Vec::new();
         for u in &list {
-            if u.pq.is_some() {
-                return Err(Status::unimplemented(
-                    "PQ transparent outputs are not verified by zwitness",
-                ));
-            }
             // A real output of the chain is still a wrong answer when it belongs to another
             // address: its script must be what one of the requested addresses pays to, and its
-            // label that address.
-            let for_request = taddr::address_of(&u.script)
-                .is_some_and(|a| a == u.address && addresses.contains(&a));
+            // label that address. Only t1 and t3 addresses are asked for, and a post-quantum
+            // output pays none of them.
+            let for_request = u.pq.is_none()
+                && taddr::address_of(&u.script)
+                    .is_some_and(|a| a == u.address && addresses.contains(&a));
             if !for_request {
                 return Err(Status::data_loss(format!(
                     "upstream UTXO {}:{} (labelled {:?}) is not an output of a requested address",
@@ -574,6 +572,31 @@ impl ProxyService {
             }
         }
         Ok(list)
+    }
+}
+
+/// Whether the UTXOs of all these addresses can be asked for and checked. Decided from the
+/// request alone, before upstream is asked: an empty answer says nothing about an address that
+/// this proxy cannot check. As in lightwalletd, a broken address is named before an
+/// unsupported one.
+fn utxo_addresses_supported(addresses: &[String]) -> Result<(), Status> {
+    let mut unsupported = None;
+    for a in addresses {
+        if taddr::script_of(a).is_some() {
+            continue;
+        }
+        if !taddr::is_pq_lookup(a) {
+            return Err(Status::invalid_argument(format!(
+                "{a:?} is not a mainnet t1/t3 address or post-quantum lookup address"
+            )));
+        }
+        unsupported.get_or_insert(a);
+    }
+    match unsupported {
+        None => Ok(()),
+        Some(a) => Err(Status::unimplemented(format!(
+            "{a:?} is a post-quantum address; zwitness does not support its UTXOs (pqTransparentSupport = false)"
+        ))),
     }
 }
 

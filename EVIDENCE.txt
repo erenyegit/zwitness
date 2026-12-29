@@ -4,18 +4,18 @@ No outside audit has been done. The author ran everything here, with AI assistan
 There are three versions in this file, the newest first. The parts about the older two are as they
 were written for those versions; only their headings were changed later.
 
-PART 0: THIS VERSION (health report, limits on checks), 2026-12-29
+PART 0: THIS VERSION (health report, limits on checks, UTXO requests), 2026-12-29
 
 Source, as git object ids (compare with: git ls-tree HEAD)
-  zwitness-core    26934081e32a2b5d0985f5eb0d275a3a745d8704
+  zwitness-core    382d9478bd2fa6e589e23d90e1027eac41520dc6
   zwitness-p2p     0e42f848c01468eb89e346e70b13e86411cca919
-  zwitness-proxy   ca9ee249c9d03344c7b899e90ee97ab71ebb30f0
+  zwitness-proxy   8b0d230dc681836a34e18dcb38cdfd4f351fe093
   tools            48b4174207b03ac52da54571379d2a23de6143a0
-  Cargo.lock       a479c4ecf2f14791c41e531c2294b64105d88c4b
+  Cargo.lock       866365207882be241bfa0f8da6c4f4f689d0a1cc
   .github          35d6b92d61fcb8c9d3fa0dc164d6973aeeaad6fd
-Program built from it with 1.97.1, SHA-256:
-  0f5b9e92914e6620d499a0b430a236e9bb03250bab4c8ff230853340e3cb9113
 Each result below names what it was made with if that is an earlier version:
+  0576b86   the version before the change to UTXO requests; its program, built with 1.97.1:
+            0f5b9e92914e6620d499a0b430a236e9bb03250bab4c8ff230853340e3cb9113
   9dbbdc1   the first version that names no newest block while it catches up; the runs used a program
             built before a last change to one comment,
             933386f4824366198adba2054bfbad203db30a2b060ae3e33c7564b013ec0026
@@ -23,24 +23,38 @@ Each result below names what it was made with if that is an earlier version:
             touched comments and one test,
             999948317446f9c4af76becc5ab1291b002b351d55991fe102c7c8addd70b962
 Same machine and compilers as in part 1. The rules that decide whether data is right did not change
-since part 1. Cargo.lock is the same, zwitness-core has one addition that only tests are built with
-(history::inside_epoch; it is not in the program above), and zwitness-p2p remembers whether a peer had
-more headers.
+since part 1, apart from which UTXO requests are refused. Cargo.lock has three more crates
+(zcash_address, f4jumble, tinyvec), zwitness-core has a function that recognises post-quantum addresses
+and one that only tests are built with (history::inside_epoch), and zwitness-p2p remembers whether a
+peer had more headers.
 
 Tests and checks
-- 168 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
+- 170 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
   clippy with -D warnings (1.100.1 and 1.91.0) and doc with -D warnings gave no warnings.
 - The steps of .github/workflows/checks.yml were run on the machine above from a clean clone with
   empty Rust and cargo directories, without network after the download step, and passed. That was
-  before fifteen tests were added and six changed. This is not a run on GitHub: those are shown there,
+  before seventeen tests were added and six changed. This is not a run on GitHub: those are shown there,
   at the commit and the pull request, and are not repeated here.
 - [04803c5, not repeated] 16 trials in which one rule of the health report and of the limits was removed
   or changed on purpose: a test failed in each. At first one was missed (turns given in order of
   arrival) and two ended in a timeout instead of a failed test; the tests were extended and those trials
   repeated.
-- 24 trials of the same kind with the code that decides when a newest block is given out: a test failed
-  in each. At first one was missed (another peer goes on where one broke off); a test was added.
+- [0576b86, not repeated] 24 trials of the same kind with the code that decides when a newest block is
+  given out: a test failed in each. At first one was missed (another peer goes on where one broke off);
+  a test was added.
 - [9dbbdc1] The tests of that version were repeated 4 times on two processor cores: no failure.
+
+UTXO requests for addresses that are not supported [test]
+In commit 0576b86 and before, such a request went to the server, and only the answer was looked at. With
+an empty answer, a post-quantum address, a broken one and one of another network all got an empty list
+and success; a t3 and a post-quantum address together got the output of the t3 address alone. The new
+test asks with 33 lists of addresses, with both UTXO calls and three kinds of server (honest, empty
+list, a post-quantum output). It fails on the old program for that reason. On the new one each list is
+refused, the server is asked 0 times, and a request with only t1 and t3 addresses is answered as before
+with one question to the server.
+10 trials in which one of the rules was removed or changed: a test failed in each. At first one was
+missed (a post-quantum output in the answer for a t1 or t3 address); the test was extended.
+All servers and outputs here are fakes. No real unspent post-quantum output was asked for.
 
 A start on stored data [test]
 The problem, in commit 04803c5 and the version before it: at a start the proxy checks its stored blocks
@@ -74,7 +88,7 @@ Other tests ran on the machine then. A second run of the new program alone: refu
 3,726,307, and "Synced" there. The heights given out had the hashes of a public server, which was
 3 blocks ahead each time. In the second run the connection to the server failed for a moment after
 that; the proxy went on naming 3,726,307.
-The program at the top of this part, once more on stored data from NU7 with the wallet file at 3,580,019:
+The program of 0576b86, once more on stored data from NU7 with the wallet file at 3,580,019:
 nothing given out until it had caught up, 7 s after 3,684,999 was checked, then 3,726,439, with the hash
 of the public server, which was 4 blocks ahead. One try to sync ended with UNAVAILABLE and left the file
 as it was; tries every 5 s were refused twice and then ended with "Synced" at 3,726,439. The content of the

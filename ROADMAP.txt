@@ -43,8 +43,9 @@ developers can use to check chain data on their own. Order and dates can change.
    Guarantee   the same as for t1 and t3: each transaction returned is real and concerns the address.
                Missing ones still cannot be detected, and an empty answer proves nothing
    Risk        an error code that ends a wallet's sync (LIMITS.txt, POST-QUANTUM ADDRESSES)
-   First step  GetTaddressTxids and GetTaddressTransactions only. The UTXO calls refuse such an address
-               before they ask the server
+   Open        what is promised. By the protocol, pqTransparentSupport = true needs all six address
+               calls, and with false a server refuses such an address. Answering only the two history
+               calls would depart from that. No code before this is decided
    Done when   real payments and spends pass the check, changed or unrelated ones are refused, t1 and t3
                behave as before, and the warning in the app is gone
 
