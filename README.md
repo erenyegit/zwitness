@@ -105,8 +105,9 @@ some wallets round it down, see [SCOPE.txt](SCOPE.txt).
 - **Local use.** It limits the expensive full-block checks, per connection and in total. It
   does not limit users, connections, memory or the amount of data, and is not ready to run
   as a public server.
-- **Not yet tested:** receiving and spending. Only syncing with an empty, view-only
-  account has been tested.
+- **Not yet tested:** receiving, spending, balances and note trees with shielded notes. All
+  wallets tried so far were empty: a view-only account in `zcash-devtool`, and in the Zkool
+  app one account restored from words, in a single trial ([PILOT.txt](PILOT.txt)).
 
 See [SCOPE.txt](SCOPE.txt) and [LIMITS.txt](LIMITS.txt) for the full picture.
 

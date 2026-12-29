@@ -80,5 +80,7 @@ with an unchanged lightwalletd.
 
 WALLETS TRIED
 zcash-devtool, commit 952200c3 (built on zcash_client_backend), with a view-only account that never
-held funds: creating the account, a first sync and later syncs. Receiving, spending and balances
-were not tried. No mobile or desktop wallet app was tried.
+held funds: creating the account, a first sync and later syncs.
+Zkool v6.42.0, the desktop app on Linux, with an empty account restored from words: one trial
+(PILOT.txt). Before that only its sync engine, in a small program without the app (EVIDENCE.txt).
+Receiving, spending and balances were not tried with either, and no phone app was tried.
