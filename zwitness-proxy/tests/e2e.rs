@@ -4213,8 +4213,31 @@ async fn only_an_answer_about_the_same_block_is_lost_data() {
             ..tree_state_at(h, false)
         };
         let deadline = Status::deadline_exceeded("");
+        // the hash as the fake upstream writes it (display order, small letters)
+        let same = tree_state_at(h, false).hash;
+        let mut mixed = same.clone();
+        let letter = same.find(|c: char| c.is_ascii_alphabetic()).unwrap();
+        mixed[letter..=letter].make_ascii_uppercase();
+        assert!(mixed != same && mixed != same.to_uppercase());
+        let mut last = same.clone();
+        last.replace_range(63.., if same.ends_with('0') { "1" } else { "0" });
+        // the bytes in the order our own blocks have them
+        let turned = {
+            let mut b = hex::decode(&same).unwrap();
+            b.reverse();
+            assert_eq!(b, ours[(h - H0) as usize].block.hash);
+            hex::encode(b)
+        };
         for (tree, answer, want) in [
             ("same block", None, Code::DataLoss),
+            (
+                "same block, capitals",
+                named(h, same.to_uppercase()),
+                Code::DataLoss,
+            ),
+            ("same block, mixed", named(h, mixed), Code::DataLoss),
+            ("one digit differs", named(h, last), Code::Unavailable),
+            ("other byte order", named(h, turned), Code::Unavailable),
             (
                 "another block",
                 named(h, "ab".repeat(32)),
@@ -4226,7 +4249,14 @@ async fn only_an_answer_about_the_same_block_is_lost_data() {
                 Code::Unavailable,
             ),
             ("no answer", Some(Err(deadline)), Code::Unavailable),
-            ("not a hash", named(h, "ab".repeat(31)), Code::DataLoss),
+            ("too short", named(h, "ab".repeat(31)), Code::DataLoss),
+            ("too long", named(h, "ab".repeat(33)), Code::DataLoss),
+            ("not hex", named(h, "xy".repeat(32)), Code::DataLoss),
+            (
+                "a prefix",
+                named(h, format!("0x{}", &same[2..])),
+                Code::DataLoss,
+            ),
             ("no hash", named(h, String::new()), Code::DataLoss),
             ("another height", Some(Ok(other_height)), Code::DataLoss),
         ] {
@@ -4252,10 +4282,11 @@ async fn only_an_answer_about_the_same_block_is_lost_data() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// A block as deep as nodes go back can no longer be another one for an honest upstream: what
-/// contradicts it is lost data, whatever upstream says about its branch, and it is not asked.
+/// From `retryable_depth` on, an answer that does not fit our block is called lost data without
+/// asking upstream for its block. Here upstream would name another one, as an honest server on
+/// another branch does: the limit is a choice, not a proof. Neither answer is served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_contradiction_too_deep_for_a_reorg_is_lost_data() {
+async fn from_the_chosen_depth_on_a_contradiction_is_called_lost_data() {
     let c = conflict();
     let depth = UP_TIP - c.height;
     for (limit, want) in [
@@ -4263,7 +4294,7 @@ async fn a_contradiction_too_deep_for_a_reorg_is_lost_data() {
         (depth + 1, (Code::Unavailable, 1)),
     ] {
         let valve: Arc<Valve> = Arc::default();
-        let (mut w, _, _, hold) = mined_service(&valve, |c| c.upstream_reorg = limit).await;
+        let (mut w, _, _, hold) = mined_service(&valve, |c| c.retryable_depth = limit).await;
         hold.go.add_permits(EVER);
         let mut t = tree_state_at(c.height, false);
         t.hash = "ab".repeat(32);

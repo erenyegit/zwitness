@@ -97,13 +97,21 @@ ERRORS DURING A REORG
   answer to GetTransaction, an address history or a UTXO call does not fit a verified block, the server
   is asked once, with GetTreeState, which block it has at that height:
     the same block                       DATA_LOSS: the server contradicts a block it has itself
+    no valid hash, or another height     DATA_LOSS
     another block, an error, or nothing  UNAVAILABLE
       within 60 s
     the verified blocks changed since    UNAVAILABLE
       the request began
-  1,000 blocks or more below the newest one the server is not asked, and the answer is DATA_LOSS. That
-  is as far back as Zebra and Zakura go (MAX_BLOCK_REORG_HEIGHT). It is a policy of those nodes, not a
-  consensus rule.
+- 1,000 blocks or more below the newest one here, the server is not asked and the answer is DATA_LOSS.
+  This is how zwitness sorts errors, not a proof that the server is wrong. A server that is a few blocks
+  ahead or behind soon agrees again, and trying again helps; 1,000 blocks are about 7 hours, and a
+  difference that old needs somebody to look at it. An honest server gets DATA_LOSS here as well if
+    its node stays on another branch that left this one so long ago, for example without an upgrade,
+    it is on another branch and far behind, because the depth is counted from the newest block here,
+    the peers of zwitness are the ones on the wrong branch.
+  Zebra and Zakura do not roll back further than 1,000 blocks either (MAX_BLOCK_REORG_HEIGHT). That is a
+  local setting of a node. It does not say that two nodes have the same block at that depth, and a server
+  can use other software.
 - This does not find out which branch is right, and nothing is given to the wallet because of it. A
   server that lies about its block gets UNAVAILABLE instead of DATA_LOSS for a false answer less than
   1,000 blocks deep, each time it is asked. From here that cannot be told from an honest server on another

@@ -10,11 +10,12 @@ histories, answers from another branch), 2026-12-30
 Source, as git object ids (compare with: git ls-tree HEAD)
   zwitness-core    382d9478bd2fa6e589e23d90e1027eac41520dc6
   zwitness-p2p     0e42f848c01468eb89e346e70b13e86411cca919
-  zwitness-proxy   d652129ca9e42adbc1e02844f6b056e3c5952cff
+  zwitness-proxy   8fb013de1785a4f315ec6a7bf047930dd1d30bce
   tools            48b4174207b03ac52da54571379d2a23de6143a0
   Cargo.lock       866365207882be241bfa0f8da6c4f4f689d0a1cc
   .github          35d6b92d61fcb8c9d3fa0dc164d6973aeeaad6fd
 Each result below names what it was made with if that is an earlier version:
+  1a911a4   this version before hashes were compared as bytes and the depth limit was described anew
   aaae563   the version before the change to answers from another branch
   3d0c249   the version before that, before a last change to comments, texts and one test
   bf968e4   the version before the change to address histories
@@ -98,12 +99,14 @@ Then the same requests are sent again.
   GetAddressUtxos             output not in its block       DATA_LOSS    UNAVAILABLE   OK, the output
                               3,685,001
 The other tests, with a fake server whose answers are chosen:
-  the server has the same block                                    DATA_LOSS, one question
-  it names another block, or answers the question with an error     UNAVAILABLE, one question
-  it answers the question without a block hash or height            DATA_LOSS
+  the server has the same block, its hash in small, capital or      DATA_LOSS, one question
+    mixed letters
+  it names another block (also one that differs in one digit, or    UNAVAILABLE, one question
+    the same bytes in the other order), or answers with an error
+  its answer has no valid hash of 32 bytes, or another height       DATA_LOSS, one question
   broken data, another transaction, one of someone else,            DATA_LOSS, no question
     an output with another value
-  the block is as deep as the limit for a reorg                     DATA_LOSS, no question
+  the block is as deep as the chosen limit (LIMITS.txt)             DATA_LOSS, no question
   one block less deep                                              UNAVAILABLE, one question
   the proxy's blocks change while the server answers,               UNAVAILABLE
     or while it is asked
@@ -111,16 +114,19 @@ The other tests, with a fake server whose answers are chosen:
   the server is silent when asked (limit 1 s in the test)           UNAVAILABLE
   the wallet leaves during the question                            the request ends
   30 false answers at the same time                                30 questions
+In commit 1a911a4 the hashes were compared as text: the same block in capital or mixed letters got
+UNAVAILABLE. An independent review of that commit found it. The test was extended and failed there for
+that reason, with each of its eight kinds of answers; now the bytes are compared.
 Five of the six new tests fail on aaae563 because it answers DATA_LOSS there or does not ask; the sixth
 calls a function of the new version and was not run on it. The older tests for DATA_LOSS pass unchanged.
-15 trials in which one of the rules was removed or changed: a test failed in each. At first one was missed
-(which block of a history the server is asked about); the test was extended and that trial repeated. The
-new tests with a fake server ran 20 times, each time on two processor cores: no failure.
+17 trials in which one of the rules was removed or changed: a test failed in each. In 1a911a4 one was
+missed at first (which block of a history the server is asked about); the test was extended. The new
+tests with a fake server ran 20 times, each time on two processor cores: no failure.
 How often this happens with a real server is not known, and it was not seen on mainnet.
-Zkool's sync engine (commit 56c26ec3) with a new, empty wallet file, once against each program: the server is
-on a branch, made up in the same way, that has a payment to the wallet's address, and the proxy is not.
-Then the proxy is given that branch too, and the engine syncs again.
-                aaae563                                     now
+[1a911a4, not repeated] Zkool's sync engine (commit 56c26ec3) with a new, empty wallet file, once against
+each program: the server is on a branch, made up in the same way, that has a payment to the wallet's
+address, and the proxy is not. Then the proxy is given that branch too, and the engine syncs again.
+                aaae563                                     1a911a4
   first sync    ended with DATA_LOSS, nothing in the file   ended with UNAVAILABLE, nothing in the file
   second sync   "Synced" at 3,685,118, with the payment     the same
 So for this engine only the message differs: its source looks at neither of the two codes. The Zkool app

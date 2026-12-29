@@ -398,6 +398,8 @@ impl ProxyService {
     /// the other, as it could by not answering at all. The question is `GetTreeState`, because
     /// lightwalletd passes it on to its node, like the calls it is about; `GetBlock` comes from
     /// a cache that follows the node with a delay.
+    ///
+    /// From `Config::retryable_depth` on upstream is not asked, and the error is `lost`.
     async fn contradiction(&self, at: u32, since: Option<&RangeEnd>, lost: Status) -> Status {
         // our block at `at`, if we are still on the chain that upstream's answer came to
         let ours = || {
@@ -408,7 +410,7 @@ impl ProxyService {
         };
         match ours() {
             Err(changed) => return changed,
-            Ok((_, tip)) if tip.saturating_sub(at) >= self.shared.cfg.upstream_reorg => {
+            Ok((_, tip)) if tip.saturating_sub(at) >= self.shared.cfg.retryable_depth => {
                 return lost;
             }
             Ok(_) => {}
@@ -427,21 +429,28 @@ impl ProxyService {
             Ok((hash, _)) => hash,
         };
         ours.reverse(); // display order, as in a tree state
-        match theirs.map(Response::into_inner) {
-            // no answer to the question
-            Ok(t) if t.height != at as u64 || hex::decode(&t.hash).map_or(0, |h| h.len()) != 32 => {
-                lost
+        let t = match theirs {
+            Ok(t) => t.into_inner(),
+            Err(e) => {
+                return Status::unavailable(format!(
+                    "upstream's answer does not fit the verified block {at}, and it does not say which block it has there ({:?}); try again",
+                    e.code()
+                ));
             }
-            Ok(t) if t.hash == hex::encode(&ours) => lost,
-            Ok(t) => Status::unavailable(format!(
-                "upstream's block {at} is {}, the verified one is {}; try again",
-                t.hash,
-                hex::encode(ours)
-            )),
-            Err(e) => Status::unavailable(format!(
-                "upstream's answer does not fit the verified block {at}, and it does not say which block it has there ({:?}); try again",
-                e.code()
-            )),
+        };
+        match hex::decode(&t.hash) {
+            Ok(theirs) if theirs.len() == 32 && t.height == at as u64 => {
+                if theirs == ours {
+                    return lost;
+                }
+                Status::unavailable(format!(
+                    "upstream's block {at} is {}, the verified one is {}; try again",
+                    hex::encode(theirs),
+                    hex::encode(ours)
+                ))
+            }
+            // no answer to the question
+            _ => lost,
         }
     }
 
