@@ -96,8 +96,9 @@ impl ProxyService {
         self.shared.cfg.start_height()
     }
 
-    fn served_tip(&self) -> Result<u32, Status> {
-        served_tip_of(&self.shared.v.read().unwrap())
+    /// The newest block as wallets are told it (see [`newest_of`]).
+    fn newest(&self) -> Result<u32, Status> {
+        newest_of(&self.shared.v.read().unwrap())
     }
 
     /// Roots of the subtrees completed before the verified range, from upstream, checked
@@ -170,14 +171,18 @@ impl ProxyService {
 
     /// Range check shared by the block methods.
     fn check_height(&self, h: u64) -> Result<u32, Status> {
-        let tip = self.served_tip()?;
         let start = self.start();
+        let (tip, newest) = {
+            let v = self.shared.v.read().unwrap();
+            (served_tip_of(&v)?, newest_of(&v))
+        };
         if h < start as u64 {
             return Err(Status::failed_precondition(format!(
                 "zwitness verifies heights from {start} on; block {h} is before that"
             )));
         }
         if h > tip as u64 {
+            newest?;
             return Err(Status::out_of_range(format!(
                 "block {h} is newer than the latest verified block {tip}"
             )));
@@ -404,7 +409,7 @@ impl ProxyService {
                 Ok(TxAt::Height(h as u64))
             }
             // stored but not yet covered by a checked commitment: report as not yet mined
-            Some(_) => Ok(TxAt::Height(0)),
+            Some(_) => newest_of(&v).map(|_| TxAt::Height(0)),
             None => {
                 let claimed = raw.height;
                 if claimed == 0 || claimed == u64::MAX {
@@ -414,7 +419,7 @@ impl ProxyService {
                         "upstream says this transaction is mined at {claimed}, before the verified range (from {start})"
                     )))
                 } else if tip.is_none_or(|t| claimed > t as u64) {
-                    Ok(TxAt::Height(0))
+                    newest_of(&v).map(|_| TxAt::Height(0))
                 } else if !block_checked {
                     Ok(TxAt::CheckBlock(claimed as u32))
                 } else {
@@ -431,7 +436,7 @@ impl ProxyService {
         client: Client,
         arg: GetAddressUtxosArg,
     ) -> Result<Vec<GetAddressUtxosReply>, Status> {
-        let tip = self.served_tip()?;
+        let tip = self.newest()?;
         let start = self.start();
         let (addresses, min_height, max_entries) =
             (arg.addresses.clone(), arg.start_height, arg.max_entries);
@@ -577,12 +582,30 @@ fn served_tip_of(v: &crate::state::Verified) -> Result<u32, Status> {
     v.checked_tip.ok_or_else(|| {
         Status::unavailable(format!(
             "zwitness has no verified blocks yet{}",
-            v.last_error
-                .as_ref()
-                .map(|e| format!(" (last problem: {e})"))
-                .unwrap_or_default()
+            last_problem(v)
         ))
     })
+}
+
+/// The highest served height, for answers that say or imply that nothing newer is known:
+/// `Unavailable` also while the proxy is still catching up after a start. Blocks that are
+/// already checked can be asked for by height meanwhile.
+fn newest_of(v: &crate::state::Verified) -> Result<u32, Status> {
+    let tip = served_tip_of(v)?;
+    if v.caught_up {
+        return Ok(tip);
+    }
+    Err(Status::unavailable(format!(
+        "zwitness is still catching up after its start (verified up to {tip} so far); try again{}",
+        last_problem(v)
+    )))
+}
+
+fn last_problem(v: &crate::state::Verified) -> String {
+    v.last_error
+        .as_ref()
+        .map(|e| format!(" (last problem: {e})"))
+        .unwrap_or_default()
 }
 
 /// lightwalletd `FilterTxPool`: keep the requested parts, drop transactions left empty.
@@ -670,7 +693,7 @@ impl CompactTxStreamer for ProxyService {
     async fn get_latest_block(&self, _: Request<ChainSpec>) -> Result<Response<BlockId>, Status> {
         // one lock: the hash must be that of the served tip, also during a reorg
         let v = self.shared.v.read().unwrap();
-        let tip = served_tip_of(&v)?;
+        let tip = newest_of(&v)?;
         let hash = v
             .chain
             .as_ref()
@@ -852,7 +875,13 @@ impl CompactTxStreamer for ProxyService {
                 .try_into()
                 .map_err(|_| Status::out_of_range("height"))?
         };
-        let tip = self.served_tip()?;
+        let (tip, newest) = {
+            let v = self.shared.v.read().unwrap();
+            (served_tip_of(&v)?, newest_of(&v))
+        };
+        if h > tip {
+            newest?;
+        }
         if h.saturating_add(1) < a || h > tip {
             return Err(Status::failed_precondition(format!(
                 "tree states are verified for heights {}..={tip} only",
@@ -923,7 +952,7 @@ impl CompactTxStreamer for ProxyService {
         &self,
         _: Request<Empty>,
     ) -> Result<Response<TreeState>, Status> {
-        let tip = self.served_tip()?;
+        let tip = self.newest()?;
         self.get_tree_state(Request::new(BlockId {
             height: tip as u64,
             hash: vec![],
@@ -951,7 +980,7 @@ impl CompactTxStreamer for ProxyService {
                 )));
             }
         };
-        let tip = self.served_tip()?;
+        let tip = self.newest()?;
         let mut all = self.prior_subtrees(pool, idx).await?;
         {
             let v = self.shared.v.read().unwrap();
@@ -1012,7 +1041,7 @@ impl CompactTxStreamer for ProxyService {
     }
 
     async fn get_lightd_info(&self, _: Request<Empty>) -> Result<Response<LightdInfo>, Status> {
-        let tip = self.served_tip()?;
+        let tip = self.newest()?;
         let mut info = up!(self.get_lightd_info(Empty {}))?.into_inner();
         if info.chain_name != "main" {
             return Err(Status::failed_precondition("upstream is not on mainnet"));
@@ -1063,7 +1092,7 @@ impl ProxyService {
             && r.end.as_ref().is_none_or(|e| e.height == 0)
         {
             r.end = Some(BlockId {
-                height: self.served_tip()? as u64,
+                height: self.newest()? as u64,
                 hash: vec![],
             });
         }

@@ -1,8 +1,9 @@
 //! What the proxy knows about its own progress, and how old it is.
 //!
-//! This only reports. It does not change what is served: a wallet gets the same answers whether
-//! the state is `working` or `error`. The HTTP status is 200 in every state; a monitor has to
-//! read `state`.
+//! This only reports; nothing here changes what is served. While the proxy catches up after a
+//! start, wallets are not told a newest block (`Verified::caught_up`), and this report says so.
+//! After that they get the same answers whether the state is `working` or `error`. The HTTP
+//! status is 200 in every state; a monitor has to read `state`.
 //!
 //! `working` means that nothing in [`Reason`] applies. It does not mean that the header tip is
 //! the network's tip: the proxy sees only what its peers show it, and peers that all follow the
@@ -83,7 +84,7 @@ impl ErrorKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
-    /// Nothing is served yet, and the last round did not fail.
+    /// Wallets are not told a newest block yet, and the last round did not fail.
     Starting,
     /// None of the reasons applies.
     Working,
@@ -107,6 +108,9 @@ impl State {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     NothingServed,
+    /// Some blocks are checked, but the proxy has not caught up since its start, so wallets are
+    /// not told a newest block (`Verified::caught_up`).
+    CatchingUp,
     LastRoundFailed,
     /// No connected peer answered a request for headers in the last `PEER_FRESH`.
     NoUsablePeer,
@@ -124,6 +128,7 @@ impl Reason {
     pub fn word(self) -> &'static str {
         match self {
             Reason::NothingServed => "nothing_served",
+            Reason::CatchingUp => "catching_up",
             Reason::LastRoundFailed => "last_round_failed",
             Reason::NoUsablePeer => "no_usable_peer",
             Reason::ServedBehindHeaders => "served_behind_headers",
@@ -220,24 +225,27 @@ struct Seen {
     /// time in the newest header
     header_time: Option<i64>,
     served_tip: Option<u32>,
+    caught_up: bool,
     connected: Vec<SocketAddr>,
     load: Load,
 }
 
 pub fn report(shared: &Shared) -> Report {
-    let (header_tip, header_time, served_tip) = {
+    let (header_tip, header_time, served_tip, caught_up) = {
         let v = shared.v.read().unwrap();
         let c = v.chain.as_ref();
         (
             c.map(|c| c.tip_height()),
             c.map(|c| c.tip().time() as i64),
             v.checked_tip,
+            v.caught_up,
         )
     };
     shared.health.report(Seen {
         header_tip,
         header_time,
         served_tip,
+        caught_up,
         connected: shared.peers.addresses(),
         load: shared.checks.load(),
     })
@@ -249,6 +257,7 @@ impl Health {
             header_tip,
             header_time,
             served_tip,
+            caught_up,
             connected,
             load,
         } = seen;
@@ -269,6 +278,7 @@ impl Health {
             }
         };
         note(served_tip.is_none(), Reason::NothingServed);
+        note(served_tip.is_some() && !caught_up, Reason::CatchingUp);
         note(m.last_round_failed == Some(true), Reason::LastRoundFailed);
         note(usable == 0, Reason::NoUsablePeer);
         note(
@@ -291,7 +301,7 @@ impl Health {
         );
         let state = if m.last_round_failed == Some(true) {
             State::Error
-        } else if served_tip.is_none() {
+        } else if served_tip.is_none() || !caught_up {
             State::Starting
         } else if reasons.is_empty() {
             State::Working
@@ -494,6 +504,7 @@ mod tests {
             header_tip: Some(100),
             header_time: Some(NOW - 20),
             served_tip: Some(99),
+            caught_up: true,
             connected: vec![peer(1), peer(2)],
             load: Load::default(),
         }
@@ -532,6 +543,7 @@ mod tests {
             header_tip: None,
             header_time: None,
             served_tip: None,
+            caught_up: false,
             connected: vec![],
             load: Load::default(),
         };
@@ -541,6 +553,18 @@ mod tests {
         assert!(r.json().contains("\"header_tip\":null"), "{}", r.json());
         h.round_ended(Err(ErrorKind::NoPeer));
         assert_eq!(h.report(nothing()).state, State::Error);
+
+        // some blocks are checked, however close to the header tip
+        let (h, _) = following();
+        let on_the_way = || Seen {
+            caught_up: false,
+            ..seen()
+        };
+        let want = (State::Starting, vec![Reason::CatchingUp]);
+        assert_eq!(verdict(&h, on_the_way()), want);
+        h.round_ended(Err(ErrorKind::UpstreamUnavailable));
+        let want = vec![Reason::CatchingUp, Reason::LastRoundFailed];
+        assert_eq!(verdict(&h, on_the_way()), (State::Error, want));
     }
 
     /// Every peer stops answering, one way or another: connections that stay open but silent,

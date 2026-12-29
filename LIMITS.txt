@@ -21,7 +21,8 @@ HEALTH REPORT (--health)
 - "working" means that no known sign of trouble is present. It does not mean that the header tip is
   the network's: peers that all hold back blocks, or follow the same dishonest branch, look healthy
   until ten minutes pass without a new header.
-- It only reports. Old blocks are served as before, whatever the state is, and wallets do not see it.
+- It only reports. Once the proxy has caught up after its start, old blocks are served whatever the
+  state is, and wallets do not see it.
 - The HTTP status is 200 in every state, also in "error". A monitor that looks at the status alone
   sees only that the program answers; it has to read "state" in the JSON.
 - The age of the newest header depends on the computer's clock. The other ages do not, but they can
@@ -30,10 +31,24 @@ HEALTH REPORT (--health)
   cannot be written to is only in the log.
 
 START
-- With --from nu7 the first height served after a start is 3,684,999, the last block before NU8, while
-  the later blocks are still being checked: for about 8 s in three starts with stored data, and 12 s
-  in a first sync. A wallet that syncs then takes that old height for the tip and can report that it
-  has finished. The next sync goes on from there. /health says "lagging" in that time.
+- Until the proxy has caught up once, it does not say what the newest block is. Calls whose answer
+  depends on that return the retryable UNAVAILABLE: GetLatestBlock, GetLightdInfo,
+  GetLatestTreeState, GetSubtreeRoots, the UTXO calls, address queries without an end, and
+  GetTransaction for a transaction that would otherwise look not mined. Blocks already checked can be
+  asked for by height.
+- Caught up means: in one round a peer answered for headers until it had no more, and everything
+  stored on disk and offered by the server up to those headers is checked. It does not mean that this
+  is the network's newest block. A server that names an old tip, or peers that hold back headers, can
+  still make an old height look like the newest one. GetLightdInfo shows the newest checked header
+  as the estimated height.
+- What was offered is asked for at the beginning of a round, so the first height given out is older by
+  the time that round took. It was 3 blocks behind a public server in two starts with stored data.
+- If the server cannot be reached at a start, or keeps sending data that fails a check, the calls above
+  stay unavailable until that changes, unless the stored blocks already reach the newest header. An
+  earlier version gave out the last checked height in that case.
+- After it has caught up, the proxy goes on naming its newest checked block when it falls behind. If
+  an old block then fails its full-block check, that block and all later ones are dropped and fetched
+  again, and the height given out goes back until the round is done.
 
 PEERS
 - New peers are looked for once in each sync round, and the first header sync is one round. If it

@@ -60,6 +60,15 @@ pub struct Verified {
     /// Highest height whose block, and every block before it, is covered by a checked
     /// `hashBlockCommitments`. Only blocks up to here are served.
     pub checked_tip: Option<u32>,
+    /// Whether `checked_tip` may be given out as the newest block. After a start it is only a
+    /// height on the way: at the end of each epoch, and after a round that failed half way.
+    /// A wallet that is told such a height takes its sync for finished there.
+    ///
+    /// Set by the syncer when a round got to the end of what the peers and upstream offered in
+    /// that round (`Syncer::note_caught_up`); that is no proof of the network's tip. It stays
+    /// set when the proxy falls behind later, and is taken back only when no checked block is
+    /// left and the sync starts over.
+    pub caught_up: bool,
     /// Last problem seen, for logs and `Unavailable` answers.
     pub last_error: Option<String>,
     /// How often the history was restored from a mark after blocks were dropped (a reorg, a

@@ -31,8 +31,8 @@ A2 Restore with birthday 3,685,000      synced to the served height; same height
 A3 Restore with an earlier birthday     clear error, no endless retry, no wrong "synced"
 A4 Leave it open for an hour            follows new blocks; requests for the mempool fail without
                                         stopping the sync; the log does not grow without bound
-A5 Stop zwitness during a sync,         sync goes on from where it was; no rescan from the start
-   start it again
+A5 Stop zwitness during a sync,         sync goes on from where it was; no rescan from the start; no
+   start it again                       "synced" at an old height while zwitness is catching up
 A6 Stop the server's connection         wallet shows the old height; /health says error or lagging
    (firewall rule for zwitness only)    within a round; recovers alone
 A7 Point zwitness at one peer that      /health says no_usable_peer within five minutes; blocks

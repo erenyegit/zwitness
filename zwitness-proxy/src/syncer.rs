@@ -85,6 +85,8 @@ pub struct Syncer {
     /// Whether upstream's tip was last seen `BEHIND` or more blocks behind the P2P
     /// header tip (logged when this changes).
     upstream_behind: bool,
+    /// In the last turn of this round's header sync a peer answered and nobody had more.
+    headers_answered: bool,
 }
 
 /// Least number of peers asked for the block a commitment check needs (see
@@ -164,6 +166,24 @@ fn display_hex(h: [u8; 32]) -> String {
     hex::encode(r)
 }
 
+/// Whether a round got to the end of what was offered in it.
+///
+/// `headers_answered`: the headers come from a peer that answered in this round until it had no
+/// more. Those read from disk are as old as the last run. `fetched`: everything from disk and
+/// upstream is stored, up to upstream's tip or the block below the newest header, whichever is
+/// lower. Without that, for example with upstream down, the checked blocks must reach the block
+/// below the newest header.
+fn caught_up(
+    headers_answered: bool,
+    fetched: bool,
+    stored: Option<u32>,
+    checked: Option<u32>,
+    header_tip: u32,
+) -> bool {
+    let Some(checked) = checked else { return false };
+    headers_answered && (fetched && stored == Some(checked) || checked + 1 >= header_tip)
+}
+
 impl Syncer {
     pub fn new(shared: Arc<Shared>, rt: Handle, client: Client) -> Self {
         let start = shared.cfg.start_height();
@@ -201,6 +221,7 @@ impl Syncer {
             disk: VecDeque::new(),
             marks: Vec::new(),
             upstream_behind: false,
+            headers_answered: false,
         }
     }
 
@@ -240,9 +261,27 @@ impl Syncer {
         self.check_commitments()?;
         let fetched = self.fetch_blocks();
         self.check_commitments()?;
+        self.note_caught_up(fetched.is_ok());
         fetched?;
         self.shared.v.write().unwrap().last_error = None;
         Ok(())
+    }
+
+    /// Lets wallets be told the checked tip as the newest block (`Verified::caught_up`) if this
+    /// round caught up. Called after the round's last commitment check.
+    fn note_caught_up(&mut self, fetched: bool) {
+        let header_tip = self.chain.as_ref().unwrap().tip_height();
+        let mut v = self.shared.v.write().unwrap();
+        let (stored, checked) = (v.store_tip(), v.checked_tip);
+        if v.caught_up || !caught_up(self.headers_answered, fetched, stored, checked, header_tip) {
+            return;
+        }
+        v.caught_up = true;
+        drop(v);
+        eprintln!(
+            "[sync] caught up: wallets are told {} as the newest block from now on",
+            checked.unwrap_or_default()
+        );
     }
 
     /// Reads the block file once. Its tree state and blocks are only queued here; they are
@@ -457,6 +496,7 @@ impl Syncer {
         let mut more = true;
         while more {
             more = false;
+            self.headers_answered = false;
             for _ in 0..pool.connected() {
                 // busy peers come back after a piece of a full-block check
                 let Some(mut p) = pool.take_first(&[], self.shared.cfg.peer_timeout) else {
@@ -466,6 +506,7 @@ impl Syncer {
                 match sync_from_peer_for(&mut p, chain, HEADER_TURN) {
                     Ok(r) => {
                         self.shared.health.peer_answered(p.addr);
+                        self.headers_answered = true;
                         more |= r.more;
                         if r.added >= 1_000 {
                             eprintln!(
@@ -973,7 +1014,14 @@ impl Syncer {
         };
         match verdict {
             Ok(()) => {
-                self.shared.v.write().unwrap().checked_tip = Some(tip);
+                {
+                    let mut v = self.shared.v.write().unwrap();
+                    if checked.is_none() {
+                        // the first blocks of a sync, or of one that starts over
+                        v.caught_up = false;
+                    }
+                    v.checked_tip = Some(tip);
+                }
                 self.shared.health.served_advanced();
                 Ok(())
             }
@@ -1421,3 +1469,28 @@ struct Timing {
 
 /// A compact block that passed `verify_compact_block`: height, header, block, txids.
 type CheckedBlock = (u32, Arc<BlockHeader>, CompactBlock, Vec<[u8; 32]>);
+
+#[cfg(test)]
+mod tests {
+    use super::caught_up;
+
+    #[test]
+    fn caught_up_needs_answers_of_this_round() {
+        let (low, top) = (Some(50), Some(99));
+        // everything offered is stored and checked: at the headers, or at a lower upstream tip
+        assert!(caught_up(true, true, top, top, 100));
+        assert!(caught_up(true, true, low, low, 100));
+        // upstream did not answer, but the headers show that nothing is missing
+        assert!(caught_up(true, false, top, top, 100));
+        // upstream failed on the way
+        assert!(!caught_up(true, false, low, low, 100));
+        // blocks above the checked ones are stored and not checked yet
+        assert!(!caught_up(true, true, top, low, 100));
+        // no peer answered: the header tip may be as old as the last run
+        assert!(!caught_up(false, true, top, top, 100));
+        assert!(!caught_up(false, false, top, top, 100));
+        // nothing checked
+        assert!(!caught_up(true, true, None, None, 100));
+        assert!(!caught_up(true, true, top, None, 100));
+    }
+}

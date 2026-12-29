@@ -61,7 +61,8 @@ Not supported (UNIMPLEMENTED):
 WHAT IT DOES NOT PROVIDE
 - Completeness. The server can leave out transactions of an address or stop sending new blocks. A
   wallet can then miss a payment or show an old or wrong balance.
-- Freshness. If the server or the peers stop, the proxy keeps serving the old tip. GetLightdInfo
+- Freshness. If the server or the peers stop, the proxy keeps serving the old tip, once it has caught
+  up after a start (LIMITS.txt, START). GetLightdInfo
   shows the newest header height as estimatedHeight. The optional health report (USAGE.txt) shows
   ages and signs of trouble to whoever reads it, but wallets get no warning.
 - Privacy. The server still sees transaction ids, transparent addresses and sent transactions, now

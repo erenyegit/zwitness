@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
 use std::thread;
 use std::time::Instant;
 
@@ -27,7 +27,7 @@ use zwitness_proxy::rpc::compact_tx_streamer_client::CompactTxStreamerClient;
 use zwitness_proxy::rpc::compact_tx_streamer_server::{CompactTxStreamer, CompactTxStreamerServer};
 use zwitness_proxy::rpc::*;
 use zwitness_proxy::service::ProxyService;
-use zwitness_proxy::state::Shared;
+use zwitness_proxy::state::{Shared, Verified};
 use zwitness_proxy::syncer::Syncer;
 use zwitness_proxy::{Config, PeerSource, Start, connect_upstream_with, server_tls};
 
@@ -406,6 +406,8 @@ enum Mode {
     BadSubtreeRoot,
     /// answers nothing (tip, server info, tree state and blocks all fail)
     Down,
+    /// names its tip, but ends every block range at the height the test set in the [`Valve`]
+    Limited,
 }
 
 /// Address streams of `TaddrStall` the fake upstream has open.
@@ -435,6 +437,27 @@ struct FakeUp {
     tip_hash: [u8; 32],
     /// stops tree-state and subtree-root requests until the test lets them go
     hold: Option<Arc<Hold>>,
+    valve: Arc<Valve>,
+}
+
+/// What the test sets and sees of an upstream in `Limited`.
+struct Valve {
+    /// highest block sent
+    upto: AtomicU32,
+    /// newest block named
+    tip: AtomicU32,
+    /// block ranges ended early so far
+    cut: AtomicUsize,
+}
+
+impl Default for Valve {
+    fn default() -> Self {
+        Valve {
+            upto: u32::MAX.into(),
+            tip: UP_TIP.into(),
+            cut: AtomicUsize::new(0),
+        }
+    }
 }
 
 struct Hold {
@@ -567,6 +590,9 @@ impl CompactTxStreamer for FakeUp {
                 hash: headers()[(UP_TIP + 1 - H0) as usize].hash().to_vec(),
             }));
         }
+        if self.mode == Mode::Limited {
+            return Ok(Response::new(block_id(self.valve.tip.load(SeqCst))));
+        }
         Ok(Response::new(BlockId {
             height: UP_TIP as u64,
             hash: self.tip_hash.to_vec(),
@@ -590,7 +616,14 @@ impl CompactTxStreamer for FakeUp {
             return Err(Status::unavailable("fake is down"));
         }
         let r = r.into_inner();
-        let (s, e) = (r.start.unwrap().height as u32, r.end.unwrap().height as u32);
+        let (s, mut e) = (r.start.unwrap().height as u32, r.end.unwrap().height as u32);
+        if self.mode == Mode::Limited && self.valve.upto.load(SeqCst) < e {
+            self.valve.cut.fetch_add(1, SeqCst);
+            e = self.valve.upto.load(SeqCst);
+            if e < s {
+                return Ok(Response::new(Box::pin(tokio_stream::empty())));
+            }
+        }
         let mode = match self.mode {
             Mode::CiphertextOnce(t) if (s..=e).contains(&t) && !self.altered.swap(true, SeqCst) => {
                 Mode::Ciphertext(t)
@@ -965,6 +998,7 @@ async fn start_full(
         tip_hash: hs[(UP_TIP - H0) as usize].hash(),
         altered: AtomicBool::new(false),
         hold: None,
+        valve: Arc::default(),
     };
     let mut up_addr = serve(CompactTxStreamerServer::new(up)).await;
     let mut rl = None;
@@ -1079,6 +1113,24 @@ async fn start_peers_clock(
     Vec<Arc<AtomicUsize>>,
     Arc<Shared>,
 ) {
+    let valve = Arc::default();
+    start_peers_valve(mode, kinds, piece, data_dir, clock, valve, tweak).await
+}
+
+/// [`start_peers_clock`] with the test's hand on the upstream.
+async fn start_peers_valve(
+    mode: Mode,
+    kinds: &[PeerKind],
+    piece: usize,
+    data_dir: Option<std::path::PathBuf>,
+    clock: Box<dyn Clock>,
+    valve: Arc<Valve>,
+    tweak: impl FnOnce(&mut Config),
+) -> (
+    CompactTxStreamerClient<Channel>,
+    Vec<Arc<AtomicUsize>>,
+    Arc<Shared>,
+) {
     let hs = headers();
     let up = FakeUp {
         mode,
@@ -1087,6 +1139,7 @@ async fn start_peers_clock(
         tip_hash: hs[(UP_TIP - H0) as usize].hash(),
         altered: AtomicBool::new(false),
         hold: None,
+        valve,
     };
     let up_addr = serve(CompactTxStreamerServer::new(up)).await;
     let mut cfg = Config::mainnet(&format!("http://{up_addr}"), Start::Nu8);
@@ -1370,17 +1423,27 @@ async fn altered_ciphertext_is_caught_by_full_block_check() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dropped_transaction_stops_at_the_last_good_block() {
-    let mut w = start(Mode::DropTx(H0 + 10)).await;
+    let (mut w, _, shared) =
+        start_peers_shared(Mode::DropTx(H0 + 10), &[PeerKind::Honest], 64, None).await;
     // blocks before the bad one are stored; the check at 3,685,010 (full block from P2P) covers them
-    assert_eq!(tip(&mut w, 60).await.unwrap().height, (H0 + 9) as u64);
-    let e = w
-        .get_block(BlockId {
-            height: (H0 + 10) as u64,
-            hash: vec![],
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(e.code(), Code::OutOfRange);
+    wait_state(&shared, "checked the good blocks", |v| {
+        v.checked_tip == Some(H0 + 9)
+    })
+    .await;
+    // they can be asked for, and nothing above them, for as long as upstream stays wrong
+    for _ in 0..10 {
+        w.get_block(block_id(H0 + 9)).await.unwrap();
+        let e = w.get_block(block_id(H0 + 10)).await.unwrap_err();
+        assert_eq!(e.code(), Code::Unavailable, "{e}");
+        // and no wallet is told that the chain ends there; it is told what went wrong
+        let e = w.get_latest_block(ChainSpec {}).await.unwrap_err();
+        assert_eq!(e.code(), Code::Unavailable, "{e}");
+        assert!(e.message().contains("still catching up"), "{e}");
+        assert_eq!(shared.v.read().unwrap().checked_tip, Some(H0 + 9));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let e = w.get_latest_block(ChainSpec {}).await.unwrap_err();
+    assert!(e.message().contains("UPSTREAM DATA REJECTED"), "{e}");
 }
 
 /// A wrong starting tree state gets nothing served: neither blocks nor the tree state itself,
@@ -2822,15 +2885,17 @@ async fn stalled_upstream_does_not_stop_the_syncer() {
 /// hold the syncer for the whole range: what arrived is stored and checked meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn trickling_upstream_does_not_hold_the_syncer() {
-    let (mut w, _, _) = start_peers_with(Mode::TrickleOnce, &[PeerKind::Honest], 64, None, |c| {
-        c.upstream_stall = std::time::Duration::from_secs(1);
-    })
-    .await;
+    let (mut w, _, shared) =
+        start_peers_with(Mode::TrickleOnce, &[PeerKind::Honest], 64, None, |c| {
+            c.upstream_stall = std::time::Duration::from_secs(1);
+        })
+        .await;
     // the first range arrives over 6 s and is cut after 1 s, with at most 20 blocks (the fake
     // peer has the full blocks up to H0 + 30, which the check at that tip needs). What counts is
-    // that the first tip served is below the end of the range, not how fast this machine is.
-    let first = tip(&mut w, 60).await.unwrap().height;
-    assert!(first < UP_TIP as u64, "{first}");
+    // that the first checked tip is below the end of the range, not how fast this machine is.
+    wait_state(&shared, "checked anything", |v| v.checked_tip.is_some()).await;
+    let first = shared.v.read().unwrap().checked_tip.unwrap();
+    assert!(first < UP_TIP, "{first}");
     wait_tip(&mut w, UP_TIP).await;
 }
 
@@ -3004,6 +3069,7 @@ async fn service_without_syncer(
         tip_hash: headers()[(UP_TIP - H0) as usize].hash(),
         altered: AtomicBool::new(false),
         hold: Some(hold.clone()),
+        valve: Arc::default(),
     };
     let up = format!("http://{}", serve(CompactTxStreamerServer::new(up)).await);
     let mut cfg = Config::mainnet(&up, Start::Nu8);
@@ -3020,12 +3086,21 @@ async fn service_without_syncer(
         c.chain = v.chain.clone();
         c.start_tree = v.start_tree.clone();
         c.checked_tip = v.checked_tip;
+        c.caught_up = v.caught_up;
         for b in &v.blocks {
             c.push(b.clone());
         }
     }
     let svc = Arc::new(ProxyService::new(shared.clone(), client));
     (svc, shared, hold)
+}
+
+/// A wallet connection to this service.
+async fn serve_service(svc: Arc<ProxyService>) -> CompactTxStreamerClient<Channel> {
+    let addr = serve(CompactTxStreamerServer::from_arc(svc)).await;
+    CompactTxStreamerClient::connect(format!("http://{addr}"))
+        .await
+        .unwrap()
 }
 
 /// Waits until no request holds the shared state any more: its tasks and threads are gone.
@@ -3585,6 +3660,378 @@ fn the_syncer_gets_a_peer_before_waiting_checks() {
     drop(tx);
     let order: Vec<&str> = rx.into_iter().collect();
     assert_eq!(order, ["syncer", "check", "check", "check", "check"]);
+}
+
+// ---------------------------------------------------------------- catching up after a start
+
+/// The last of the stored blocks in [`cut_blocks`].
+const CUT: u32 = H0 + 20;
+
+/// A data dir as a proxy leaves it that stopped at block `CUT`, with later headers.
+async fn stopped_at_cut(name: &str) -> std::path::PathBuf {
+    let d = data_dir(name);
+    let (mut w, _) = start_peers_dir(Mode::Honest, &[PeerKind::Honest], 64, Some(d.clone())).await;
+    wait_tip(&mut w, UP_TIP).await;
+    let good = wait_block_file(&d.join(format!("blocks-{H0}.bin")), STORED).await;
+    let d2 = copied(&d, &format!("{name}-cut"));
+    // the tree state, then the blocks H0..=CUT
+    let (at, n) = block_records(&good)[(CUT - H0 + 1) as usize];
+    std::fs::write(d2.join(format!("blocks-{H0}.bin")), &good[..at + n]).unwrap();
+    d2
+}
+
+/// Waits (at most a minute) until `f` holds for the proxy's state.
+async fn wait_state(shared: &Shared, what: &str, f: impl Fn(&Verified) -> bool) {
+    let end = Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        {
+            let v = shared.v.read().unwrap();
+            if f(&v) {
+                return;
+            }
+            assert!(
+                Instant::now() < end,
+                "never {what}: checked {:?}, {:?}",
+                v.checked_tip,
+                v.last_error
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+async fn soon<T>(f: impl Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(20), f)
+        .await
+        .expect("an answer within 20 s")
+}
+
+/// Every call whose answer depends on what the newest block is: name, and the code of the error.
+async fn calls_about_the_tip(
+    w: &mut CompactTxStreamerClient<Channel>,
+) -> Vec<(&'static str, Option<Code>)> {
+    async fn drain<T>(
+        r: Result<tonic::Response<tonic::Streaming<T>>, Status>,
+    ) -> Result<(), Status> {
+        let mut s = r?.into_inner();
+        while s.message().await?.is_some() {}
+        Ok(())
+    }
+    let utxos = GetAddressUtxosArg {
+        addresses: vec![utxo_address()],
+        ..Default::default()
+    };
+    let mut open_end = taddr_filter(&utxo_address(), H0 + 1, FULL_TO);
+    open_end.range.as_mut().unwrap().end = None;
+    let mut out = Vec::new();
+    let mut add = |name, r: Result<(), Status>| out.push((name, r.err().map(|e| e.code())));
+    add(
+        "GetLatestBlock",
+        soon(w.get_latest_block(ChainSpec {})).await.map(drop),
+    );
+    add(
+        "GetLightdInfo",
+        soon(w.get_lightd_info(Empty {})).await.map(drop),
+    );
+    add(
+        "GetLatestTreeState",
+        soon(w.get_latest_tree_state(Empty {})).await.map(drop),
+    );
+    add(
+        "GetSubtreeRoots",
+        soon(async {
+            drain(
+                w.get_subtree_roots(GetSubtreeRootsArg {
+                    start_index: 0,
+                    shielded_protocol: 2,
+                    max_entries: 0,
+                })
+                .await,
+            )
+            .await
+        })
+        .await,
+    );
+    add(
+        "GetAddressUtxos",
+        soon(w.get_address_utxos(utxos.clone())).await.map(drop),
+    );
+    add(
+        "GetAddressUtxosStream",
+        soon(async { drain(w.get_address_utxos_stream(utxos).await).await }).await,
+    );
+    add(
+        "GetTaddressTransactions, no end",
+        soon(async { drain(w.get_taddress_transactions(open_end).await).await }).await,
+    );
+    out
+}
+
+/// A proxy with an upstream that sends blocks up to `upto` only, until the test changes that.
+async fn start_limited(
+    data_dir: Option<std::path::PathBuf>,
+    upto: u32,
+) -> (CompactTxStreamerClient<Channel>, Arc<Shared>, Arc<Valve>) {
+    let valve = Arc::new(Valve {
+        upto: upto.into(),
+        ..Default::default()
+    });
+    let (w, _, shared) = start_peers_valve(
+        Mode::Limited,
+        &[PeerKind::Honest; 2],
+        64,
+        data_dir,
+        Box::new(SystemClock::default()),
+        valve.clone(),
+        |_| {},
+    )
+    .await;
+    (w, shared, valve)
+}
+
+/// A proxy that starts with stored blocks up to `CUT` and cannot get the later ones yet, though
+/// it knows their headers and upstream names a higher tip. `CUT` must not be given out as the
+/// newest block: a wallet would take its sync for finished there. The rest of the way is held
+/// by the test, not by time. Afterwards the newest block is given out, with its own hash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_height_on_the_way_is_not_given_out_as_the_newest_block() {
+    let d = stopped_at_cut("on-the-way").await;
+    let (mut w, shared, valve) = start_limited(Some(d), CUT).await;
+    // wallets that ask all the time, from the start on, each on its own connection
+    let done = Arc::new(AtomicBool::new(false));
+    let mut wallets = Vec::new();
+    for _ in 0..4 {
+        let (mut w, done) = (another_wallet(&shared).await, done.clone());
+        wallets.push(tokio::spawn(async move {
+            let (mut tips, mut refused) = (Vec::new(), 0);
+            while !done.load(SeqCst) {
+                match soon(w.get_latest_block(ChainSpec {})).await {
+                    Ok(b) => tips.push(b.into_inner()),
+                    Err(e) => {
+                        assert_eq!(e.code(), Code::Unavailable, "{e}");
+                        refused += 1;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            (tips, refused)
+        }));
+    }
+    // the stored blocks are checked, and at least one whole round after that got no further
+    wait_state(&shared, "checked the stored blocks", |v| {
+        v.checked_tip == Some(CUT)
+    })
+    .await;
+    let n = valve.cut.load(SeqCst);
+    wait_state(&shared, "tried again", |_| valve.cut.load(SeqCst) >= n + 2).await;
+
+    let e = soon(w.get_latest_block(ChainSpec {}))
+        .await
+        .map(|b| b.into_inner().height)
+        .expect_err("a height on the way was given out as the newest block");
+    assert_eq!(e.code(), Code::Unavailable, "{e}");
+    for (name, code) in calls_about_the_tip(&mut w).await {
+        assert_eq!(code, Some(Code::Unavailable), "{name}");
+    }
+    let r = health::report(&shared);
+    assert!(r.reasons.contains(&Reason::CatchingUp), "{r:?}");
+    // the blocks checked so far can be asked for
+    let got = soon(range(&mut w, H0 + 1, CUT, vec![])).await.unwrap();
+    assert_eq!(got.len(), (CUT - H0) as usize);
+
+    valve.upto.store(u32::MAX, SeqCst);
+    wait_tip(&mut w, UP_TIP).await;
+    for (name, code) in calls_about_the_tip(&mut w).await {
+        assert_eq!(code, None, "{name}");
+    }
+    done.store(true, SeqCst);
+    let hash = headers()[(UP_TIP - H0) as usize].hash().to_vec();
+    for t in wallets {
+        let (tips, refused) = soon(t).await.unwrap();
+        assert!(refused > 0, "asked during the start");
+        for t in tips {
+            assert_eq!((t.height, &t.hash), (UP_TIP as u64, &hash));
+        }
+    }
+}
+
+/// A proxy that caught up once goes on naming its newest checked block when it falls behind
+/// (here: blocks are dropped and upstream does not send them again).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proxy_that_falls_behind_later_still_names_its_newest_block() {
+    let (mut w, shared, valve) = start_limited(None, u32::MAX).await;
+    wait_tip(&mut w, UP_TIP).await;
+    valve.upto.store(CUT, SeqCst);
+    {
+        let mut v = shared.v.write().unwrap();
+        for b in &mut v.blocks[(CUT + 1 - H0) as usize..] {
+            Arc::make_mut(&mut b.block).hash[0] ^= 1;
+        }
+    }
+    wait_tip(&mut w, CUT).await;
+    let n = valve.cut.load(SeqCst);
+    wait_state(&shared, "tried again", |_| valve.cut.load(SeqCst) >= n + 2).await;
+    assert_eq!(tip(&mut w, 1).await.unwrap().height, CUT as u64);
+    for (name, code) in calls_about_the_tip(&mut w).await {
+        assert_eq!(code, None, "{name}");
+    }
+    valve.upto.store(u32::MAX, SeqCst);
+    wait_tip(&mut w, UP_TIP).await;
+}
+
+/// A proxy that lost every block and starts over is on the way again, though it had caught up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_that_starts_over_is_on_the_way_again() {
+    let (mut w, shared, valve) = start_limited(None, u32::MAX).await;
+    wait_tip(&mut w, UP_TIP).await;
+    valve.upto.store(CUT, SeqCst);
+    {
+        // neither restoring nor rebuilding the history works
+        // (see `failed_history_rebuild_starts_over_without_blaming_upstream`)
+        let mut v = shared.v.write().unwrap();
+        for b in &mut v.blocks {
+            b.roots.sapling[0] ^= 1;
+        }
+        v.start_tree.as_mut().unwrap().sapling_tree = "zz".into();
+        let n = v.blocks.len();
+        Arc::make_mut(&mut v.blocks[n - 1].block).hash[0] ^= 1;
+    }
+    wait_state(&shared, "started over", |v| {
+        v.history_restores.1 == 1 && v.checked_tip == Some(CUT)
+    })
+    .await;
+    let n = valve.cut.load(SeqCst);
+    wait_state(&shared, "tried again", |_| valve.cut.load(SeqCst) >= n + 2).await;
+    let e = w.get_latest_block(ChainSpec {}).await.unwrap_err();
+    assert_eq!(e.code(), Code::Unavailable, "{e}");
+    valve.upto.store(u32::MAX, SeqCst);
+    wait_tip(&mut w, UP_TIP).await;
+}
+
+/// Headers read from disk, or from an earlier round, are as old as that. A round in which no
+/// peer answered a request for headers (here: the only peer is busy) does not make the proxy
+/// caught up, though upstream names no newer block than the checked one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_headers_from_a_peer_a_round_does_not_count() {
+    let valve = Arc::new(Valve {
+        upto: CUT.into(),
+        ..Default::default()
+    });
+    let up = FakeUp {
+        mode: Mode::Limited,
+        blocks: compact(),
+        txs: HashMap::new(),
+        tip_hash: [0; 32],
+        altered: AtomicBool::new(false),
+        hold: None,
+        valve: valve.clone(),
+    };
+    let up = format!("http://{}", serve(CompactTxStreamerServer::new(up)).await);
+    let mut cfg = Config::mainnet(&up, Start::Nu8);
+    cfg.peers = PeerSource::Fixed(vec![fake_peer()]);
+    cfg.target_peers = 1;
+    cfg.peer_timeout = std::time::Duration::from_secs(1);
+    let client = connect_upstream_with(&up, std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+    let shared = Shared::new(cfg);
+    let mut syncer = Syncer::new(shared.clone(), tokio::runtime::Handle::current(), client);
+    let rounds = tokio::task::spawn_blocking(move || {
+        let state = || {
+            let v = shared.v.read().unwrap();
+            (v.checked_tip, v.caught_up)
+        };
+        // upstream names UP_TIP and sends less
+        assert!(syncer.round().is_err());
+        assert_eq!(state(), (Some(CUT), false));
+        // now it names the block the proxy has, but the peer is in use
+        valve.tip.store(CUT, SeqCst);
+        let peer = shared
+            .peers
+            .take(std::time::Duration::from_secs(5))
+            .unwrap();
+        syncer.round().map_err(|e| e.msg).unwrap();
+        assert_eq!(state(), (Some(CUT), false));
+        // the peer answers, and upstream has nothing newer: that is what the proxy goes by
+        shared.peers.put(peer);
+        syncer.round().map_err(|e| e.msg).unwrap();
+        assert_eq!(state(), (Some(CUT), true));
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(60), rounds)
+        .await
+        .expect("the rounds end")
+        .unwrap();
+}
+
+/// The state at the end of an epoch during a start: later blocks are stored, but only those up
+/// to `CUT` are checked. Every call, one by one. Refused calls ask upstream for nothing about
+/// the tip and leave no work behind, also when the wallet has gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_while_only_a_part_is_checked() {
+    let (svc, shared, hold) = service_without_syncer(Mode::Honest, false).await;
+    {
+        let mut v = shared.v.write().unwrap();
+        v.checked_tip = Some(CUT);
+        v.caught_up = false;
+    }
+    let mut w = serve_service(svc.clone()).await;
+    let while_served = Arc::strong_count(&shared);
+    for (name, code) in calls_about_the_tip(&mut w).await {
+        assert_eq!(code, Some(Code::Unavailable), "{name}");
+    }
+    assert_eq!(hold.arrived.available_permits(), 0, "upstream was asked");
+
+    // by height: what is checked is served, what is above may exist
+    let b = soon(w.get_block(block_id(CUT))).await.unwrap();
+    assert_eq!(b.into_inner().height, CUT as u64);
+    let above = soon(w.get_block(block_id(CUT + 1))).await.unwrap_err();
+    assert_eq!(above.code(), Code::Unavailable, "{above}");
+    let above = soon(range(&mut w, CUT, CUT + 1, vec![])).await.unwrap_err();
+    assert_eq!(above.code(), Code::Unavailable, "{above}");
+    let above = soon(w.get_tree_state(block_id(CUT + 1))).await.unwrap_err();
+    assert_eq!(above.code(), Code::Unavailable, "{above}");
+
+    // a transaction that is mined above must not look like one that is not mined
+    let txs = raw_txs();
+    let of = |hs: std::ops::RangeInclusive<u32>| {
+        let (id, (_, h)) = txs.iter().find(|(_, (_, h))| hs.contains(h)).unwrap();
+        (id.to_vec(), *h as u64)
+    };
+    let get = |id: &[u8]| TxFilter {
+        block: None,
+        index: 0,
+        hash: id.to_vec(),
+    };
+    let (low, low_h) = of(H0 + 1..=CUT);
+    let (high, _) = of(CUT + 1..=UP_TIP);
+    let r = soon(w.get_transaction(get(&low))).await.unwrap();
+    assert_eq!(r.into_inner().height, low_h);
+    let e = soon(w.get_transaction(get(&high))).await.unwrap_err();
+    assert_eq!(e.code(), Code::Unavailable, "{e}");
+    // the same when its block is not even stored
+    shared.v.write().unwrap().truncate(CUT);
+    let e = soon(w.get_transaction(get(&high))).await.unwrap_err();
+    assert_eq!(e.code(), Code::Unavailable, "{e}");
+
+    // a wallet leaves in the middle of a range of checked blocks
+    let r = BlockRange {
+        start: Some(block_id(H0)),
+        end: Some(block_id(CUT)),
+        pool_types: vec![],
+    };
+    let mut s = w.get_block_range(r).await.unwrap().into_inner();
+    s.message().await.unwrap().unwrap();
+    drop(s);
+    wait_released(&shared, while_served).await;
+
+    // caught up, at the same height: the answers from before
+    shared.v.write().unwrap().caught_up = true;
+    let b = soon(w.get_latest_block(ChainSpec {})).await.unwrap();
+    assert_eq!(b.into_inner().height, CUT as u64);
+    let above = soon(w.get_block(block_id(CUT + 1))).await.unwrap_err();
+    assert_eq!(above.code(), Code::OutOfRange, "{above}");
+    let r = soon(w.get_transaction(get(&high))).await.unwrap();
+    assert_eq!(r.into_inner().height, 0);
 }
 
 // ---------------------------------------------------------------- health
