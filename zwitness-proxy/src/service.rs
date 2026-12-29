@@ -22,10 +22,20 @@ use crate::rpc::compact_tx_streamer_server::CompactTxStreamer;
 use crate::rpc::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::limits::{Check, Client};
 use crate::state::{
-    FullCheckError, Shared, ensure_full_checked, ensure_full_checked_at,
-    ensure_full_checked_ordered, servable,
+    FullCheckError, Shared, ensure_full_checked_at, ensure_full_checked_ordered, needs_full_check,
+    no_place, servable,
 };
+
+/// Stops a check when the request it belongs to is dropped: the wallet went away.
+struct StopWithRequest(Arc<AtomicBool>);
+
+impl Drop for StopWithRequest {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 
 /// What [`ProxyService::check_tx`] found.
 enum TxAt {
@@ -175,21 +185,35 @@ impl ProxyService {
         Ok(h as u32)
     }
 
-    async fn full_check(&self, lo: u32, hi: u32) -> Result<(), Status> {
-        let shared = self.shared.clone();
-        tokio::task::spawn_blocking(move || ensure_full_checked(&shared, lo, hi))
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?
-            .map_err(full_check_status)
+    /// A place among the checks under way, if one of these heights still needs its check;
+    /// waits a while for one. Refusing is retryable, and nothing unchecked is served instead.
+    async fn place(
+        &self,
+        client: Client,
+        heights: impl Iterator<Item = u32>,
+    ) -> Result<Option<Check>, Status> {
+        if !needs_full_check(&self.shared, heights) {
+            return Ok(None);
+        }
+        let s = &self.shared;
+        match s.checks.admit(client, s.cfg.check_wait).await {
+            Ok(c) => Ok(Some(c)),
+            Err(e) => Err(full_check_status(no_place(&e))),
+        }
     }
 
-    /// [`Self::full_check`] for scattered heights, all at once (several peers in parallel).
-    async fn full_check_at(&self, heights: Vec<u32>) -> Result<(), Status> {
+    /// Full-block checks these heights for `client`, all at once (several peers in parallel).
+    async fn full_check(&self, client: Client, heights: Vec<u32>) -> Result<(), Status> {
+        let place = self.place(client, heights.iter().copied()).await?;
         let shared = self.shared.clone();
-        tokio::task::spawn_blocking(move || ensure_full_checked_at(&shared, heights))
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?
-            .map_err(full_check_status)
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _stop = StopWithRequest(cancel.clone());
+        tokio::task::spawn_blocking(move || {
+            ensure_full_checked_at(&shared, place, heights, &cancel)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map_err(full_check_status)
     }
 
     /// A verified block, only if it also passed the full-block check (when that is on). The
@@ -214,6 +238,7 @@ impl ProxyService {
     /// Streams verified blocks `start..=end` (either direction), each passed through `f`.
     fn stream_blocks(
         &self,
+        client: Client,
         start: u32,
         end: u32,
         f: impl Fn(CompactBlock) -> CompactBlock + Send + 'static,
@@ -229,13 +254,24 @@ impl ProxyService {
             let total = hi - lo + 1;
             // the whole range is checked by several peers at once; blocks are sent as soon as
             // every block before them (in stream order) is checked
+            let place = tokio::select! {
+                p = me.place(client, lo..=hi) => p,
+                () = tx.closed() => return,
+            };
+            let place = match place {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            };
             let (ptx, mut prx) = mpsc::unbounded_channel::<u32>();
             let cancel = Arc::new(AtomicBool::new(false));
             let checker = {
                 let shared = me.shared.clone();
                 let cancel = cancel.clone();
                 tokio::task::spawn_blocking(move || {
-                    ensure_full_checked_ordered(&shared, lo, hi, reverse, &cancel, |n| {
+                    ensure_full_checked_ordered(&shared, place, lo, hi, reverse, &cancel, |n| {
                         let _ = ptx.send(n);
                     })
                 })
@@ -321,13 +357,14 @@ impl ProxyService {
     /// root.
     async fn checked_tx(
         &self,
+        client: Client,
         raw: &RawTransaction,
         want: Option<[u8; 32]>,
     ) -> Result<u64, Status> {
         match self.check_tx(raw, want, false)? {
             TxAt::Height(h) => Ok(h),
             TxAt::CheckBlock(c) => {
-                self.full_check(c, c).await?;
+                self.full_check(client, vec![c]).await?;
                 match self.check_tx(raw, want, true)? {
                     TxAt::Height(h) => Ok(h),
                     TxAt::CheckBlock(_) => unreachable!("not asked for after the check"),
@@ -391,6 +428,7 @@ impl ProxyService {
 
     async fn checked_utxos(
         &self,
+        client: Client,
         arg: GetAddressUtxosArg,
     ) -> Result<Vec<GetAddressUtxosReply>, Status> {
         let tip = self.served_tip()?;
@@ -473,7 +511,7 @@ impl ProxyService {
         };
         // the UTXO blocks and the spending blocks in one check, fetched in parallel
         heights.extend(spends);
-        self.full_check_at(heights).await?;
+        self.full_check(client, heights).await?;
         let full = self.shared.cfg.full_block_check;
         let changed =
             || Status::unavailable("verified blocks changed meanwhile (reorg); try again");
@@ -646,6 +684,7 @@ impl CompactTxStreamer for ProxyService {
     }
 
     async fn get_block(&self, req: Request<BlockId>) -> Result<Response<CompactBlock>, Status> {
+        let client = req.remote_addr();
         let id = req.into_inner();
         if id.height == 0 && id.hash.is_empty() {
             return Err(Status::invalid_argument(
@@ -658,7 +697,7 @@ impl CompactTxStreamer for ProxyService {
             ));
         }
         let h = self.check_height(id.height)?;
-        self.full_check(h, h).await?;
+        self.full_check(client, vec![h]).await?;
         Ok(Response::new(self.block(h)?))
     }
 
@@ -678,11 +717,12 @@ impl CompactTxStreamer for ProxyService {
         &self,
         req: Request<BlockRange>,
     ) -> Result<Response<Self::GetBlockRangeStream>, Status> {
+        let client = req.remote_addr();
         let (s, e, pools) = self.range(Some(req.into_inner()))?;
         let pools = canonical_pools(pools)?;
-        Ok(Response::new(
-            self.stream_blocks(s, e, move |b| filter_pools(b, &pools)),
-        ))
+        Ok(Response::new(self.stream_blocks(client, s, e, move |b| {
+            filter_pools(b, &pools)
+        })))
     }
 
     type GetBlockRangeNullifiersStream = BoxStream<CompactBlock>;
@@ -690,6 +730,7 @@ impl CompactTxStreamer for ProxyService {
         &self,
         req: Request<BlockRange>,
     ) -> Result<Response<Self::GetBlockRangeNullifiersStream>, Status> {
+        let client = req.remote_addr();
         let (s, e, pools) = self.range(Some(req.into_inner()))?;
         // lightwallet-protocol: MUST ignore TRANSPARENT and PQ_TRANSPARENT here
         let pools = canonical_pools(
@@ -698,7 +739,7 @@ impl CompactTxStreamer for ProxyService {
                 .filter(|p| *p != TRANSPARENT && *p != PQ_TRANSPARENT)
                 .collect(),
         )?;
-        Ok(Response::new(self.stream_blocks(s, e, move |b| {
+        Ok(Response::new(self.stream_blocks(client, s, e, move |b| {
             nullifiers_only(filter_pools(b, &pools))
         })))
     }
@@ -707,6 +748,7 @@ impl CompactTxStreamer for ProxyService {
         &self,
         req: Request<TxFilter>,
     ) -> Result<Response<RawTransaction>, Status> {
+        let client = req.remote_addr();
         let f = req.into_inner();
         let want: [u8; 32] = f.hash.as_slice().try_into().map_err(|_| {
             Status::invalid_argument("GetTransaction: only a 32-byte txid is supported")
@@ -717,7 +759,7 @@ impl CompactTxStreamer for ProxyService {
             hash: want.to_vec(),
         }))?
         .into_inner();
-        let height = self.checked_tx(&raw, Some(want)).await?;
+        let height = self.checked_tx(client, &raw, Some(want)).await?;
         Ok(Response::new(RawTransaction {
             data: raw.data,
             height,
@@ -740,7 +782,8 @@ impl CompactTxStreamer for ProxyService {
         &self,
         req: Request<TransparentAddressBlockFilter>,
     ) -> Result<Response<Self::GetTaddressTxidsStream>, Status> {
-        self.taddress_txs(req.into_inner(), false).await
+        self.taddress_txs(req.remote_addr(), req.into_inner(), false)
+            .await
     }
 
     type GetTaddressTransactionsStream = BoxStream<RawTransaction>;
@@ -748,7 +791,8 @@ impl CompactTxStreamer for ProxyService {
         &self,
         req: Request<TransparentAddressBlockFilter>,
     ) -> Result<Response<Self::GetTaddressTransactionsStream>, Status> {
-        self.taddress_txs(req.into_inner(), true).await
+        self.taddress_txs(req.remote_addr(), req.into_inner(), true)
+            .await
     }
 
     async fn get_taddress_balance(
@@ -946,7 +990,9 @@ impl CompactTxStreamer for ProxyService {
         &self,
         req: Request<GetAddressUtxosArg>,
     ) -> Result<Response<GetAddressUtxosReplyList>, Status> {
-        let list = self.checked_utxos(req.into_inner()).await?;
+        let list = self
+            .checked_utxos(req.remote_addr(), req.into_inner())
+            .await?;
         Ok(Response::new(GetAddressUtxosReplyList {
             address_utxos: list,
         }))
@@ -957,7 +1003,9 @@ impl CompactTxStreamer for ProxyService {
         &self,
         req: Request<GetAddressUtxosArg>,
     ) -> Result<Response<Self::GetAddressUtxosStreamStream>, Status> {
-        let list = self.checked_utxos(req.into_inner()).await?;
+        let list = self
+            .checked_utxos(req.remote_addr(), req.into_inner())
+            .await?;
         Ok(Response::new(Box::pin(tokio_stream::iter(
             list.into_iter().map(Ok),
         ))))
@@ -1004,6 +1052,7 @@ impl CompactTxStreamer for ProxyService {
 impl ProxyService {
     async fn taddress_txs(
         &self,
+        client: Client,
         f: TransparentAddressBlockFilter,
         full: bool,
     ) -> Result<Response<BoxStream<RawTransaction>>, Status> {
@@ -1039,14 +1088,10 @@ impl ProxyService {
             shared: self.shared.clone(),
             upstream: self.upstream.clone(),
         };
-        tokio::spawn(async move {
+        let mut work = async move |tx: &mpsc::Sender<Result<RawTransaction, Status>>| {
             let stall = me.shared.cfg.upstream_stall;
             loop {
-                let next = tokio::select! {
-                    m = tokio::time::timeout(stall, stream.message()) => m,
-                    // the wallet went away: end the upstream call too
-                    () = tx.closed() => return,
-                };
+                let next = tokio::time::timeout(stall, stream.message()).await;
                 let next = next.unwrap_or_else(|_| {
                     Err(Status::unavailable(format!(
                         "upstream sent nothing for {} s",
@@ -1056,7 +1101,7 @@ impl ProxyService {
                 let r = match next {
                     Ok(None) => return,
                     Err(e) => Err(e),
-                    Ok(Some(raw)) => match me.checked_tx(&raw, None).await {
+                    Ok(Some(raw)) => match me.checked_tx(client, &raw, None).await {
                         Err(e) => Err(e),
                         Ok(h) if h == 0 || h == u64::MAX || h < lo as u64 || h > hi as u64 => {
                             Err(Status::data_loss(format!(
@@ -1064,7 +1109,7 @@ impl ProxyService {
                             )))
                         }
                         Ok(h) => me
-                            .involves(&raw.data, h as u32, &script, &addr)
+                            .involves(client, &raw.data, h as u32, &script, &addr)
                             .await
                             .map(|()| RawTransaction {
                                 data: raw.data,
@@ -1077,6 +1122,13 @@ impl ProxyService {
                     return;
                 }
             }
+        };
+        tokio::spawn(async move {
+            tokio::select! {
+                () = work(&tx) => {}
+                // the wallet went away: end the upstream call and a check under way too
+                () = tx.closed() => {}
+            }
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
@@ -1086,7 +1138,14 @@ impl ProxyService {
     /// "sent or received funds"). Outputs and inputs come from the raw transaction, which
     /// `checked_tx` tied to the block; a spent output's script comes from its verified block,
     /// after that block's full-block check (with the check off, from upstream's compact block).
-    async fn involves(&self, raw: &[u8], h: u32, script: &[u8], addr: &str) -> Result<(), Status> {
+    async fn involves(
+        &self,
+        client: Client,
+        raw: &[u8],
+        h: u32,
+        script: &[u8],
+        addr: &str,
+    ) -> Result<(), Status> {
         let (mut prevouts, outs) = transparent_io(raw, h)
             .map_err(|e| Status::data_loss(format!("upstream transaction: {e}")))?;
         if outs.iter().any(|s| s == script) {
@@ -1101,7 +1160,7 @@ impl ProxyService {
                 .map(|(t, _)| v.txid_index.get(t).copied())
                 .collect()
         };
-        self.full_check_at(at.iter().flatten().copied().collect())
+        self.full_check(client, at.iter().flatten().copied().collect())
             .await?;
         let full = self.shared.cfg.full_block_check;
         let changed =

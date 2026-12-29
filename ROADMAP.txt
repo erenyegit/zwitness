@@ -1,0 +1,70 @@
+ROADMAP
+
+Plans, not features. What works today is in SCOPE.txt and LIMITS.txt. The aim is a part that wallet
+developers can use to check chain data on their own. Order and dates can change.
+
+1. AUTOMATIC CHECKS (written; first run on GitHub still open)
+   Benefit     a change that breaks a check is seen before it is used
+   Needs       a push to GitHub
+   Guarantee   none changes
+   Risk        a test that depends on time fails on a slow machine
+   Done when   all jobs of .github/workflows/checks.yml pass on GitHub for this version, three times in
+               a row without a repeat, and a branch with a broken test, a changed file that is not in
+               MANIFEST.sha256 and a clippy warning fails in the right job
+
+2. HEALTH AND DATA AGE (first version works: --health)
+   Benefit     whoever runs the proxy sees that data is old, and why
+   Guarantee   none changes; what is served is the same
+   Risk        "working" is read as "at the tip of the network", which it does not mean
+   Next        decide whether a wallet should be told, and how. Refusing to serve old data is another
+               decision: it would stop a wallet that could still show verified, older data
+   Done when   the states match what happened in the trial of PILOT.txt, steps A5 to A7
+
+3. LIMITS ON WORK (first version works: full-block checks)
+   Benefit     one client or a silent peer no longer stops the others or the header sync
+   Guarantee   none changes: over the limit a request waits or gets a retryable error, never
+               unchecked data
+   Risk        numbers that do not fit a real wallet
+   Next        a limit on bytes in memory; options for the numbers, once a trial shows what is needed
+   Done when   the peak memory of a first sync has a bound that is written down and tested
+
+4. A TRIAL WITH ONE REAL WALLET (next)
+   Benefit     shows whether an unchanged wallet can use the proxy at all
+   Needs       1 to 3; the owner's agreement for every step with funds
+   Guarantee   none changes
+   Risk        a wallet treats a temporary error as final, or shows old data as current
+   Done when   PILOT.txt passes, or its failures are written down with their causes
+
+5. A LIBRARY INTERFACE (later, after 4)
+   Benefit     a wallet checks data in its own process, without a second program or a local server
+   Needs       what 4 shows about errors and restarts; a decision about who downloads
+   Guarantee   must stay the same as the proxy's; the caller must not be able to skip a check without
+               saying so
+   Risk        an interface fixed too early; a phone that cannot carry the cost of full blocks
+   First step  no new code in wallets: write down the smallest set of calls (start from a checkpoint,
+               add headers, add compact blocks with their proof data, ask for verified blocks and tree
+               states, go back after a reorg) and rebuild the proxy on top of it
+   Done when   the proxy uses only that interface, all tests pass unchanged, and a small example feeds
+               verified blocks to zcash_client_backend's scan_cached_blocks
+
+6. CHEAPER VERIFICATION (research only)
+   Today most of the traffic is full blocks from peers: in the measured first sync 3.93 GB passed the
+   network during the wallet's sync, for about 179,000 blocks.
+   a. Unchanged lightwalletd. A compact block does not carry what is needed to rebuild a transaction
+      id, so the full block has to come from somewhere once. After that the digests kept on disk are
+      enough. Skipping blocks would mean less checking, not cheaper checking.
+   b. A server that can do more, optional. For transactions of version 5 and later the digests that
+      the proxy keeps now (57 MB for 178,844 blocks in one data directory) could come from the server.
+      They need no trust: a wrong one does not give the transaction id. Older transactions would still
+      need their full bytes. The server could refuse to send them, so the way over peers must stay.
+   c. Header proofs, such as FlyClient or a server that proves its answers against a header the wallet
+      gives. The choice of the chain must not move to that server: the newest header still has to come
+      from several peers, and the work of the chain has to be compared.
+   Privacy     b and c do not tell a server more than the range of blocks, which it sees today. Peers
+               would no longer see which full blocks are fetched.
+   Order       b before c: it saves the largest part and does not touch how the chain is chosen.
+   Done when   for b: a measurement of size and time for the same range, and a written comparison of
+               what is trusted before and after. No protocol is proposed before that.
+
+NOT PLANNED
+A public server, a new network protocol, checking all consensus rules, and storing keys.

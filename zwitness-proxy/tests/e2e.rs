@@ -22,6 +22,7 @@ use zwitness_core::compact::{CompactBlock, CompactTx};
 use zwitness_core::fullblock::parse_full_block;
 use zwitness_core::header::BlockHeader;
 use zwitness_p2p::codec::{self, read_message};
+use zwitness_proxy::health::{self, Clock, ErrorKind, Reason, State, SystemClock};
 use zwitness_proxy::rpc::compact_tx_streamer_client::CompactTxStreamerClient;
 use zwitness_proxy::rpc::compact_tx_streamer_server::{CompactTxStreamer, CompactTxStreamerServer};
 use zwitness_proxy::rpc::*;
@@ -245,6 +246,9 @@ fn fake_peer_kind(kind: PeerKind) -> (SocketAddr, Arc<AtomicUsize>) {
     (addr, count)
 }
 
+/// `getheaders` messages all fake peers received (for `measure_load`, which runs alone).
+static GETHEADERS: AtomicUsize = AtomicUsize::new(0);
+
 fn serve_peer(mut s: std::net::TcpStream, kind: PeerKind, getdata: Arc<AtomicUsize>) {
     let all = headers();
     let parent = all[0].prev_hash();
@@ -273,6 +277,7 @@ fn serve_peer(mut s: std::net::TcpStream, kind: PeerKind, getdata: Arc<AtomicUsi
             }
             "getheaders" if kind == PeerKind::NoHeaders => send(&mut s, "headers", &[0]),
             "getheaders" => {
+                GETHEADERS.fetch_add(1, SeqCst);
                 let n = p[4] as usize;
                 let loc: Vec<[u8; 32]> = (0..n)
                     .map(|i| p[5 + 32 * i..37 + 32 * i].try_into().unwrap())
@@ -1057,6 +1062,23 @@ async fn start_peers_with(
     Vec<Arc<AtomicUsize>>,
     Arc<Shared>,
 ) {
+    let clock = Box::new(SystemClock::default());
+    start_peers_clock(mode, kinds, piece, data_dir, clock, tweak).await
+}
+
+/// [`start_peers_with`] with the clock of the health report.
+async fn start_peers_clock(
+    mode: Mode,
+    kinds: &[PeerKind],
+    piece: usize,
+    data_dir: Option<std::path::PathBuf>,
+    clock: Box<dyn Clock>,
+    tweak: impl FnOnce(&mut Config),
+) -> (
+    CompactTxStreamerClient<Channel>,
+    Vec<Arc<AtomicUsize>>,
+    Arc<Shared>,
+) {
     let hs = headers();
     let up = FakeUp {
         mode,
@@ -1080,7 +1102,7 @@ async fn start_peers_with(
     let client = connect_upstream_with(&cfg.upstream, std::time::Duration::from_secs(1))
         .await
         .unwrap();
-    let shared = Shared::new(cfg);
+    let shared = Shared::with_clock(cfg, clock);
     let syncer = Syncer::new(
         shared.clone(),
         tokio::runtime::Handle::current(),
@@ -3151,4 +3173,549 @@ async fn tip_lowered_during_a_range_ends_the_stream() {
     assert!(s.next().await.is_none());
     drop(s);
     wait_released(&shared, before).await;
+}
+
+// ---------------------------------------------------------------- load
+
+/// Another wallet connection to a proxy with the same shared state.
+async fn another_wallet(shared: &Arc<Shared>) -> CompactTxStreamerClient<Channel> {
+    let up = connect_upstream_with(&shared.cfg.upstream, std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+    let svc = CompactTxStreamerServer::new(ProxyService::new(shared.clone(), up));
+    CompactTxStreamerClient::connect(format!("http://{}", serve(svc).await))
+        .await
+        .unwrap()
+}
+
+fn block_id(h: u32) -> BlockId {
+    BlockId {
+        height: h as u64,
+        hash: vec![],
+    }
+}
+
+/// Threads of this process (Linux; 0 elsewhere).
+fn threads() -> usize {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("Threads:"))
+                .and_then(|v| v.trim().parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+/// Runs `jobs` at once; returns seconds, answers, errors by code and the most extra threads.
+async fn load<T: Send + 'static>(
+    jobs: Vec<impl Future<Output = Result<T, Status>> + Send + 'static>,
+) -> String {
+    let base = threads();
+    let t0 = Instant::now();
+    let js: Vec<_> = jobs.into_iter().map(tokio::spawn).collect();
+    let (mut most, mut ok, mut errs) = (0, 0, BTreeMap::<String, usize>::new());
+    for j in js {
+        let mut j = j;
+        let r = loop {
+            most = most.max(threads());
+            tokio::select! {
+                r = &mut j => break r.unwrap(),
+                () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            }
+        };
+        match r {
+            Ok(_) => ok += 1,
+            Err(e) => *errs.entry(format!("{:?}", e.code())).or_default() += 1,
+        }
+    }
+    format!(
+        "{:.2} s, {ok} answered, errors {errs:?}, up to {} more threads",
+        t0.elapsed().as_secs_f64(),
+        most.saturating_sub(base)
+    )
+}
+
+/// What many requests at once cost; prints, asserts nothing. Run alone:
+/// `cargo test -p zwitness-proxy --test e2e measure_load -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement, not a check"]
+async fn measure_load() {
+    // header requests while wallets keep every peer busy (first: the counter covers every
+    // proxy in the process)
+    {
+        let (mut w, _, shared) =
+            start_peers_shared(Mode::Honest, &[PeerKind::Slow(150); 2], 1, None).await;
+        wait_tip(&mut w, UP_TIP).await;
+        let ask = async |secs: u64| {
+            let a = GETHEADERS.load(SeqCst);
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            GETHEADERS.load(SeqCst) - a
+        };
+        let idle = ask(3).await;
+        let stop = Arc::new(AtomicBool::new(false));
+        for _ in 0..12 {
+            let (mut c, stop, shared) = (w.clone(), stop.clone(), shared.clone());
+            tokio::spawn(async move {
+                while !stop.load(SeqCst) {
+                    let _ = range(&mut c, H0 + 1, H0 + 30, vec![]).await;
+                    // the same blocks again: forget that they were checked
+                    for b in &mut shared.v.write().unwrap().blocks {
+                        b.full_checked = false;
+                    }
+                }
+            });
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let busy = ask(6).await;
+        stop.store(true, SeqCst);
+        println!(
+            "LOAD getheaders per second: idle {:.1}, 2 peers and 12 wallets {:.1}",
+            idle as f64 / 3.0,
+            busy as f64 / 6.0
+        );
+    }
+    let slow = [PeerKind::Slow(50); 4];
+    for (name, n, same) in [
+        ("1 wallet, 30 blocks", 1u32, true),
+        ("8 wallets, the same 30 blocks", 8, true),
+        ("30 wallets, another block each", 30, false),
+    ] {
+        let (mut w, counts, _) = start_peers_shared(Mode::Honest, &slow, 1, None).await;
+        wait_tip(&mut w, UP_TIP).await;
+        let before = counts.iter().map(|c| c.load(SeqCst)).sum::<usize>();
+        let jobs = (0..n)
+            .map(|k| {
+                let mut c = w.clone();
+                let (lo, hi) = if same {
+                    (H0 + 1, H0 + 30)
+                } else {
+                    (H0 + 1 + k, H0 + 1 + k)
+                };
+                async move { range(&mut c, lo, hi, vec![]).await }
+            })
+            .collect();
+        let r = load(jobs).await;
+        let g = counts.iter().map(|c| c.load(SeqCst)).sum::<usize>() - before;
+        println!("LOAD {name}: {r}, {g} getdata");
+    }
+    // many requests that wait for a block no peer sends, and one that needs nothing
+    {
+        let t = H0 + 20;
+        let (mut w, counts, shared) =
+            start_peers_with(Mode::Honest, &[PeerKind::SilentFor(t); 3], 1, None, |c| {
+                c.peer_timeout = std::time::Duration::from_secs(5);
+            })
+            .await;
+        wait_tip(&mut w, UP_TIP).await;
+        w.get_block(block_id(H0 + 2)).await.unwrap();
+        let base = threads();
+        let mut js = Vec::new();
+        for _ in 0..4 {
+            let c = another_wallet(&shared).await;
+            for _ in 0..150 {
+                let mut c = c.clone();
+                js.push(tokio::spawn(async move { c.get_block(block_id(t)).await }));
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let more = threads() - base;
+        let refused = js.iter().filter(|j| j.is_finished()).count();
+        let t0 = Instant::now();
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            w.get_block(block_id(H0 + 2)),
+        )
+        .await;
+        println!(
+            "LOAD 600 requests for a block no peer sends: {more} more threads, {refused} ended within 1 s; a checked block then took {:.2} s ({})",
+            t0.elapsed().as_secs_f64(),
+            match r {
+                Ok(Ok(_)) => "answered".to_string(),
+                Ok(Err(e)) => format!("{:?}", e.code()),
+                Err(_) => "no answer".to_string(),
+            }
+        );
+        let a = counts.iter().map(|c| c.load(SeqCst)).sum::<usize>();
+        for j in js {
+            j.abort();
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+        println!(
+            "LOAD every one of them left: {} getdata and {} more threads 8 s later",
+            counts.iter().map(|c| c.load(SeqCst)).sum::<usize>() - a,
+            threads().saturating_sub(base)
+        );
+        // blocking tasks still running would keep the test from ending
+        std::process::exit(0);
+    }
+}
+
+/// Waits until no full-block check is under way.
+async fn wait_no_checks(shared: &Arc<Shared>) {
+    let end = Instant::now() + std::time::Duration::from_secs(30);
+    while shared.checks.load().checks > 0 {
+        assert!(Instant::now() < end, "a check is still under way");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// Waits until `n` requests have a check under way.
+async fn wait_checks(shared: &Arc<Shared>, n: usize) {
+    let end = Instant::now() + std::time::Duration::from_secs(10);
+    while shared.checks.load().checks < n {
+        assert!(Instant::now() < end, "{:?}", shared.checks.load());
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// More requests than places, all for a block no peer sends: those without a place get a
+/// retryable error that says why, and a request that needs no check is answered meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn too_many_checks_are_refused_and_do_not_stop_other_requests() {
+    let t = H0 + 20;
+    let (mut w, _, shared) =
+        start_peers_with(Mode::Honest, &[PeerKind::SilentFor(t); 2], 1, None, |c| {
+            c.peer_timeout = std::time::Duration::from_secs(5);
+            (c.max_checks, c.max_checks_per_client) = (3, 2);
+            c.max_checks_waiting = 4;
+            c.check_wait = std::time::Duration::from_millis(200);
+        })
+        .await;
+    wait_tip(&mut w, UP_TIP).await;
+    w.get_block(block_id(H0 + 2)).await.unwrap();
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let mut c = w.clone();
+        held.push(tokio::spawn(async move { c.get_block(block_id(t)).await }));
+    }
+    wait_checks(&shared, 2).await;
+    // this connection has all it may have: single requests and ranges
+    let e = w.get_block(block_id(t)).await.unwrap_err();
+    assert_eq!(e.code(), Code::Unavailable, "{e}");
+    assert!(e.message().contains("2 requests of this connection"), "{e}");
+    let (got, e) = range_partial(&mut w, t, t + 1).await;
+    let e = e.expect("an error");
+    assert!(got.is_empty());
+    assert_eq!(e.code(), Code::Unavailable, "{e}");
+    assert!(e.message().contains("busy"), "{e}");
+    // another connection still gets a place; after that nobody does
+    let mut other = another_wallet(&shared).await;
+    let mut o = other.clone();
+    held.push(tokio::spawn(async move { o.get_block(block_id(t)).await }));
+    wait_checks(&shared, 3).await;
+    let e = other.get_block(block_id(t)).await.unwrap_err();
+    assert!(e.message().contains("3 requests are having"), "{e}");
+    // what is checked already needs no place
+    let b = w.get_block(block_id(H0 + 2)).await.unwrap().into_inner();
+    assert_eq!(b.height, (H0 + 2) as u64);
+    assert_eq!(shared.checks.load().refused, 3);
+    assert!(held.iter().all(|j| !j.is_finished()));
+    for j in held {
+        j.abort();
+    }
+    wait_no_checks(&shared).await;
+}
+
+/// More requests than places, with peers that answer: they wait for their turn and all of
+/// them are answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_over_the_limit_wait_for_a_place() {
+    let (mut w, _, shared) =
+        start_peers_with(Mode::Honest, &[PeerKind::Slow(20); 2], 1, None, |c| {
+            (c.max_checks, c.max_checks_per_client) = (2, 1);
+            c.check_wait = std::time::Duration::from_secs(60);
+        })
+        .await;
+    wait_tip(&mut w, UP_TIP).await;
+    let mut js = Vec::new();
+    for h in H0 + 1..=H0 + 12 {
+        let mut c = w.clone();
+        js.push(tokio::spawn(async move { c.get_block(block_id(h)).await }));
+    }
+    for (j, h) in js.into_iter().zip(H0 + 1..) {
+        assert_eq!(j.await.unwrap().unwrap().into_inner().height, h as u64);
+    }
+    wait_no_checks(&shared).await;
+    assert_eq!(shared.checks.load(), Default::default());
+}
+
+/// A wallet that leaves while a single block is being checked for it ends the check: the
+/// request under way is not repeated with other peers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wallet_that_leaves_ends_the_check_of_a_single_request() {
+    let t = H0 + 20;
+    let (mut w, counts, shared) =
+        start_peers_shared(Mode::Honest, &[PeerKind::SilentFor(t); 3], 1, None).await;
+    wait_tip(&mut w, UP_TIP).await;
+    let total = || counts.iter().map(|c| c.load(SeqCst)).sum::<usize>();
+    let before = total();
+    let mut c = w.clone();
+    let j = tokio::spawn(async move { c.get_block(block_id(t)).await });
+    while total() == before {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    j.abort();
+    wait_no_checks(&shared).await;
+    // `FULL_BLOCK_ATTEMPTS` requests (6) when nobody stops it
+    assert_eq!(total() - before, 1);
+}
+
+/// Two wallets wait for the same block, one fetch for both. The one whose request fetches it
+/// leaves: the other is still answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wallet_that_leaves_does_not_end_a_check_another_waits_for() {
+    let (mut w, counts, shared) =
+        start_peers_shared(Mode::Honest, &[PeerKind::Slow(300); 2], 1, None).await;
+    wait_tip(&mut w, UP_TIP).await;
+    let mut other = another_wallet(&shared).await;
+    let total = || counts.iter().map(|c| c.load(SeqCst)).sum::<usize>();
+    for h in H0 + 3..H0 + 6 {
+        let before = total();
+        let mut c = w.clone();
+        let j = tokio::spawn(async move { c.get_block(block_id(h)).await });
+        while total() == before {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let mut o = other.clone();
+        let second = tokio::spawn(async move { o.get_block(block_id(h)).await });
+        wait_checks(&shared, 2).await;
+        j.abort();
+        let b = second.await.unwrap().unwrap().into_inner();
+        assert_eq!(b.height, h as u64);
+        wait_no_checks(&shared).await;
+    }
+    // and a range, whose first piece the wallet that left had claimed
+    assert_eq!(
+        range(&mut other, H0 + 3, H0 + 6, vec![])
+            .await
+            .unwrap()
+            .len(),
+        4
+    );
+}
+
+/// The same for an address stream: the transaction it is at needs the full-block check of an
+/// earlier block, which no peer sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wallet_that_leaves_ends_the_checks_of_an_address_stream() {
+    let txs = raw_txs();
+    let (lo, hi) = (H0 + 1, UP_TIP);
+    // a transaction that spends an output of an address and pays nothing back to it, in the
+    // first height of the address's history
+    let (addr, paid_at) = txs
+        .iter()
+        .filter(|(_, (_, h))| (lo..=hi).contains(h))
+        .find_map(|(id, (_, h))| {
+            let (ins, outs) = io(&txs, id);
+            ins.iter().find_map(|(t, i)| {
+                let s = io(&txs, txs.get_key_value(t)?.0)
+                    .1
+                    .get(*i as usize)?
+                    .clone();
+                let x = zwitness_core::taddr::address_of(&s)?;
+                let at = txs[t].1;
+                (!outs.contains(&s) && at >= lo && at < *h).then_some((x, at))
+            })
+        })
+        .expect("fixture has a spend of an output paid in the range");
+    let (mut w, counts, shared) =
+        start_peers_shared(Mode::Honest, &[PeerKind::SilentFor(paid_at); 3], 1, None).await;
+    wait_tip(&mut w, UP_TIP).await;
+    let total = || counts.iter().map(|c| c.load(SeqCst)).sum::<usize>();
+    let before = total();
+    let st = w
+        .get_taddress_transactions(taddr_filter(&addr, lo, hi))
+        .await
+        .unwrap();
+    wait_checks(&shared, 1).await;
+    while total() == before {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    drop(st);
+    wait_no_checks(&shared).await;
+    assert_eq!(total() - before, 1);
+}
+
+/// The syncer gets the next peer that comes back, also when a check asked before it. With
+/// only the checks' own order, wallets that keep every peer busy stop the header sync.
+#[test]
+fn the_syncer_gets_a_peer_before_waiting_checks() {
+    let t = std::time::Duration::from_secs(5);
+    let addr = fake_peer();
+    let pool = zwitness_proxy::peers::PeerPool::new(PeerSource::Fixed(vec![addr]), 1, t);
+    assert_eq!(pool.refill(), 1);
+    let busy = pool.take(t).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::scope(|s| {
+        for _ in 0..4 {
+            let (tx, pool) = (tx.clone(), &pool);
+            s.spawn(move || {
+                let p = pool.take(t).expect("a peer");
+                tx.send("check").unwrap();
+                pool.put(p);
+            });
+        }
+        thread::sleep(std::time::Duration::from_millis(50));
+        s.spawn(|| {
+            let p = pool.take_first(&[], t).expect("a peer");
+            tx.send("syncer").unwrap();
+            pool.put(p);
+        });
+        while !pool.syncer_waits() {
+            thread::yield_now();
+        }
+        pool.put(busy);
+    });
+    drop(tx);
+    let order: Vec<&str> = rx.into_iter().collect();
+    assert_eq!(order, ["syncer", "check", "check", "check", "check"]);
+}
+
+// ---------------------------------------------------------------- health
+
+/// Seconds of the monotonic and the wall clock, set by the test.
+#[derive(Clone)]
+struct TestClock(Arc<std::sync::Mutex<(u64, i64)>>);
+
+impl Clock for TestClock {
+    fn monotonic(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.0.lock().unwrap().0)
+    }
+    fn unix(&self) -> i64 {
+        self.0.lock().unwrap().1
+    }
+}
+
+/// One HTTP request to the health listener: status line and body.
+async fn http(addr: SocketAddr, req: &str) -> (String, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut r = String::new();
+    s.read_to_string(&mut r).await.unwrap();
+    let (head, body) = r.split_once("\r\n\r\n").expect("an HTTP answer");
+    (head.lines().next().unwrap().into(), body.into())
+}
+
+/// The whole way from the syncer to the HTTP answer, with a clock the test sets: a synced
+/// proxy is `working`; the same proxy is not once its newest header is old, or once upstream
+/// fails; and what it serves is the same in all of these.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn health_follows_the_sync_and_does_not_change_what_is_served() {
+    let newest = headers().last().unwrap().time() as i64;
+    let clock = TestClock(Arc::new(std::sync::Mutex::new((50, newest + 30))));
+    let (mut w, _, shared) = start_peers_clock(
+        Mode::Honest,
+        &[PeerKind::Honest; 2],
+        64,
+        None,
+        Box::new(clock.clone()),
+        |_| {},
+    )
+    .await;
+    wait_tip(&mut w, UP_TIP).await;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(health::serve(l, shared.clone()));
+    let get = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\n\r\n");
+
+    // the round that served the last block may not have ended yet
+    let end = Instant::now() + std::time::Duration::from_secs(10);
+    while health::report(&shared).state != State::Working {
+        assert!(Instant::now() < end, "{:?}", health::report(&shared));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let (status, body) = http(addr, &get).await;
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    assert_eq!(
+        body,
+        format!(
+            "{{\"state\":\"working\",\"reasons\":[],\"header_tip\":{},\"served_tip\":{UP_TIP},\
+             \"behind\":1,\"newest_header_age_s\":30,\"header_tip_unchanged_s\":0,\
+             \"served_tip_unchanged_s\":0,\"peers_connected\":2,\"peers_usable\":2,\
+             \"last_error\":null,\"checks\":{{\"requests\":0,\"requests_waiting\":0,\"pieces\":0,\
+             \"pieces_waiting\":0,\"refused\":0}}}}",
+            UP_TIP + 1
+        )
+    );
+    let served = range(&mut w, H0 + 1, FULL_TO, vec![]).await.unwrap();
+
+    // the peers go on answering, without a new header
+    *clock.0.lock().unwrap() = (50 + 601, newest + 631);
+    let want = [Reason::NewestHeaderOld, Reason::HeaderTipUnchanged];
+    let end = Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        // until the next header round, the last answers are too old to count as well
+        let r = health::report(&shared);
+        assert_eq!(r.state, State::Lagging);
+        if r.reasons == want {
+            break;
+        }
+        assert!(Instant::now() < end, "{r:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(tip(&mut w, 1).await.unwrap().height, UP_TIP as u64);
+    assert_eq!(
+        range(&mut w, H0 + 1, FULL_TO, vec![]).await.unwrap(),
+        served
+    );
+}
+
+/// A failing upstream shows as its kind only: no address, no message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn health_names_the_kind_of_an_error_only() {
+    let (_, _, shared) = start_peers_shared(Mode::Down, &[PeerKind::Honest], 64, None).await;
+    let end = Instant::now() + std::time::Duration::from_secs(20);
+    let r = loop {
+        let r = health::report(&shared);
+        if r.last_error.is_some() {
+            break r;
+        }
+        assert!(Instant::now() < end, "{r:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(r.state, State::Error);
+    assert_eq!(r.last_error.unwrap().0, ErrorKind::UpstreamUnavailable);
+    assert_eq!(r.served_tip, None);
+    let j = r.json();
+    assert!(!j.contains("127.0.0.1") && !j.contains("http"), "{j}");
+    assert!(
+        !j.contains("GetLatestBlock") && !j.contains("GetTreeState"),
+        "{j}"
+    );
+}
+
+/// Callers that send nothing do not keep the health answer from others for long, and other
+/// machines cannot be given access by a wrong address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_health_listener_is_local_and_survives_silent_callers() {
+    let (_, _, shared) = start_peers_shared(Mode::Down, &[PeerKind::Honest], 64, None).await;
+    let open = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let e = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        health::serve(open, shared.clone()),
+    )
+    .await
+    .expect("refused at once")
+    .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+    let r = std::process::Command::new(env!("CARGO_BIN_EXE_zwitness"))
+        .args(["--health", "0.0.0.0:0"])
+        .output()
+        .unwrap();
+    assert_eq!(r.status.code(), Some(2), "{r:?}");
+
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(health::serve(l, shared));
+    let mut silent = Vec::new();
+    for _ in 0..20 {
+        silent.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+    }
+    let get = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let r = tokio::time::timeout(std::time::Duration::from_secs(30), http(addr, get)).await;
+    assert_eq!(r.expect("an answer").0, "HTTP/1.1 200 OK");
+    let (status, _) = http(addr, "GET /health HTTP/1.1\r\nHost: x.example\r\n\r\n").await;
+    assert_eq!(status, "HTTP/1.1 403 Forbidden");
 }

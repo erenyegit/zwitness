@@ -4,8 +4,9 @@ NETWORK AND HEIGHTS
 Zcash mainnet only. Two starting points, chosen with --from:
   nu7  from NU7 activation, height 3,543,405 (default)
   nu8  from NU8 activation, height 3,685,000
-Wallets with an earlier birthday are not supported. A later network upgrade needs a new version of
-this program.
+Wallets with an earlier birthday are not supported. Some wallets round the birthday down: Zkool does,
+to a multiple of 1,000, so there the first birthday that works with nu7 is 3,544,000. A later network
+upgrade needs a new version of this program.
 
 WHAT IS CHECKED BEFORE A BLOCK IS SERVED
 1. Headers: Equihash solution, difficulty, time rules and links, from a checkpoint in the source.
@@ -61,7 +62,8 @@ WHAT IT DOES NOT PROVIDE
 - Completeness. The server can leave out transactions of an address or stop sending new blocks. A
   wallet can then miss a payment or show an old or wrong balance.
 - Freshness. If the server or the peers stop, the proxy keeps serving the old tip. GetLightdInfo
-  shows the newest header height as estimatedHeight, but there is no warning about data age.
+  shows the newest header height as estimatedHeight. The optional health report (USAGE.txt) shows
+  ages and signs of trouble to whoever reads it, but wallets get no warning.
 - Privacy. The server still sees transaction ids, transparent addresses and sent transactions, now
   from the proxy's address. Peers see that address and which full blocks it fetches. Without
   --peers, the DNS seeders are looked up too.

@@ -21,6 +21,8 @@ struct Inner {
     idle: Vec<Peer>,
     in_use: HashSet<SocketAddr>,
     tried: HashMap<SocketAddr, Instant>,
+    /// callers of `take_first` waiting now
+    first: usize,
 }
 
 pub struct PeerPool {
@@ -37,6 +39,7 @@ impl PeerPool {
                 idle: Vec::new(),
                 in_use: HashSet::new(),
                 tried: HashMap::new(),
+                first: 0,
             }),
             source,
             target,
@@ -49,6 +52,26 @@ impl PeerPool {
         self.inner.lock().unwrap().in_use.len()
     }
 
+    /// Addresses of the connected peers (idle or busy).
+    pub fn addresses(&self) -> Vec<SocketAddr> {
+        self.inner.lock().unwrap().in_use.iter().copied().collect()
+    }
+
+    /// [`Self::take_except`] for the syncer: while it waits, a peer that comes back goes to it,
+    /// not to a full-block check. Wallet requests can keep every peer busy, and without new
+    /// headers the proxy would fall behind.
+    pub fn take_first(&self, avoid: &[SocketAddr], wait: Duration) -> Option<Peer> {
+        self.inner.lock().unwrap().first += 1;
+        let p = self.wait_for(avoid, wait, 0);
+        self.inner.lock().unwrap().first -= 1;
+        p
+    }
+
+    /// True while the syncer waits for a peer.
+    pub fn syncer_waits(&self) -> bool {
+        self.inner.lock().unwrap().first > 0
+    }
+
     /// Takes an idle peer, waiting up to `wait` for one to come back.
     pub fn take(&self, wait: Duration) -> Option<Peer> {
         self.take_except(&[], wait)
@@ -57,11 +80,18 @@ impl PeerPool {
     /// Takes an idle peer whose address is not in `avoid`, waiting up to `wait` for one to
     /// come back. Returns `None` at once when every connected peer is in `avoid`.
     pub fn take_except(&self, avoid: &[SocketAddr], wait: Duration) -> Option<Peer> {
+        self.wait_for(avoid, wait, 1)
+    }
+
+    /// Leaves `leave` idle peers to each caller of `take_first`.
+    fn wait_for(&self, avoid: &[SocketAddr], wait: Duration, leave: usize) -> Option<Peer> {
         let end = Instant::now() + wait;
         loop {
             {
                 let mut g = self.inner.lock().unwrap();
-                if let Some(i) = g.idle.iter().rposition(|p| !avoid.contains(&p.addr)) {
+                if g.idle.len() > leave * g.first
+                    && let Some(i) = g.idle.iter().rposition(|p| !avoid.contains(&p.addr))
+                {
                     return Some(g.idle.remove(i));
                 }
                 if !avoid.is_empty() && g.in_use.iter().all(|a| avoid.contains(a)) {

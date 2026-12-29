@@ -1,0 +1,59 @@
+PLAN FOR A TRIAL WITH A REAL WALLET
+
+This is a plan. Only parts of A2, A3, A5 and A10 have been run, with the sync engine alone and not the
+application (EVIDENCE.txt, part 0). The rest has not been tried.
+
+WHY ZKOOL ON A DESKTOP FIRST
+Read in the source of https://github.com/hhanh00/zkool2, commit 56c26ec3 (2026-12-28):
+- The server is a setting, and http:// is accepted, so no certificate is needed on 127.0.0.1.
+- It uses nine calls. zwitness answers all of them except GetMempoolStream, and that one runs apart
+  from the sync: when it fails it is tried again after a few seconds.
+- It supports NU8, and runs on Linux, where zwitness has been tested.
+- Its own example sync_bench runs the same sync engine without a window, so that part can be
+  repeated by a script.
+A phone comes later: it needs zwitness reachable from another device, so TLS with a certificate the
+phone trusts, and a computer that stays on.
+
+SET-UP
+1. zwitness from a fixed commit, with --data-dir and --health 127.0.0.1:9068. Write down the commit,
+   the program's SHA-256, the wallet's version and the server.
+2. A second wallet directory synced directly with the same server, for comparison.
+3. Keys: a new wallet made for the trial. Its words are not written into logs, screenshots, this
+   repository or a bug report.
+
+A. WITHOUT FUNDS
+Step                                    Passes if
+A1 Create a new wallet                  created; its birthday is within the verified range
+A2 Restore with birthday 3,685,000      synced to the served height; same height as directly. Not
+   and with 3,544,000                   3,543,405: Zkool rounds down to a multiple of 1,000, which
+                                        is below the first height zwitness can check
+A3 Restore with an earlier birthday     clear error, no endless retry, no wrong "synced"
+A4 Leave it open for an hour            follows new blocks; requests for the mempool fail without
+                                        stopping the sync; the log does not grow without bound
+A5 Stop zwitness during a sync,         sync goes on from where it was; no rescan from the start
+   start it again
+A6 Stop the server's connection         wallet shows the old height; /health says error or lagging
+   (firewall rule for zwitness only)    within a round; recovers alone
+A7 Point zwitness at one peer that      /health says no_usable_peer within five minutes; blocks
+   stops answering                      verified before are still served
+A8 A reorg                              the wallet rewinds and goes on. Cannot be ordered on mainnet:
+                                        watch for one, or use the recorded blocks of the tests
+A9 Every error zwitness can return      what the wallet shows and whether it tries again: UNAVAILABLE,
+                                        DATA_LOSS, FAILED_PRECONDITION, OUT_OF_RANGE, UNIMPLEMENTED
+A10 16 and 40 requests at once          no request lost without an error; memory and threads noted
+
+B. WITH FUNDS: ONLY AFTER THE OWNER OF THE FUNDS AGREES TO EACH TRANSACTION
+B1 Receive a small shielded amount      seen after the next block, in both wallets
+B2 Receive a transparent amount         the same; shielding it works
+B3 Balance and history                  equal in both wallets at the same height
+B4 Send                                 accepted and mined; both wallets agree afterwards
+B5 Restore from the words               same balance and history
+
+THE TRIAL SUCCEEDS if every step of A passes, both wallets agree at the same height, and no step
+needs a change in the wallet.
+IT FAILS if one of these happens: the wallets differ; the wallet shows "synced" with data zwitness
+refused; an error of zwitness that is temporary is final for the wallet; the wallet needs a call
+zwitness does not support in order to sync, receive or send.
+
+NOT COVERED
+Testnet and regtest: zwitness knows mainnet only. Other wallets, other systems and long-term use.

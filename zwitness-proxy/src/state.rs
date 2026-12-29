@@ -13,6 +13,8 @@ use zwitness_core::history::TreeRoots;
 use zwitness_core::txwitness::block_witness;
 
 use crate::Config;
+use crate::health::{Clock, Health, SystemClock};
+use crate::limits::{Check, Gate, Refused};
 use crate::peers::PeerPool;
 use crate::rpc::TreeState;
 
@@ -231,11 +233,19 @@ pub struct Shared {
     /// Blocks full-block checks are fetching right now.
     pub in_flight: InFlight,
     pub peers: PeerPool,
+    /// Limits the full-block checks of all wallet requests together.
+    pub checks: Arc<Gate>,
+    pub health: Health,
     pub cfg: Config,
 }
 
 impl Shared {
     pub fn new(cfg: Config) -> Arc<Self> {
+        Self::with_clock(cfg, Box::new(SystemClock::default()))
+    }
+
+    /// [`Self::new`] with the clock the health report uses.
+    pub fn with_clock(cfg: Config, clock: Box<dyn Clock>) -> Arc<Self> {
         Arc::new(Shared {
             v: RwLock::new(Verified {
                 start: cfg.start_height(),
@@ -245,6 +255,12 @@ impl Shared {
             new_witnesses: Default::default(),
             in_flight: Default::default(),
             peers: PeerPool::new(cfg.peers.clone(), cfg.target_peers, cfg.peer_timeout),
+            checks: Gate::new(
+                cfg.max_checks,
+                cfg.max_checks_per_client,
+                cfg.max_checks_waiting,
+            ),
+            health: Health::new(clock),
             cfg,
         })
     }
@@ -283,7 +299,7 @@ const PIPELINE_DEPTH: usize = 2;
 /// Makes sure every block in `lo..=hi` was compared with its P2P full block. Blocking.
 /// Returns an error naming the first block that could not be checked or did not match.
 pub fn ensure_full_checked(shared: &Shared, lo: u32, hi: u32) -> Result<(), FullCheckError> {
-    ensure_full_checked_ordered(shared, lo, hi, false, &AtomicBool::new(false), |_| {})
+    ensure_full_checked_at(shared, None, (lo..=hi).collect(), &AtomicBool::new(false))
 }
 
 /// Like [`ensure_full_checked`], for a stream. The range is split into pieces of
@@ -291,8 +307,12 @@ pub fn ensure_full_checked(shared: &Shared, lo: u32, hi: u32) -> Result<(), Full
 /// `target_peers` peers in parallel; a piece is not given again to a peer that failed it. `progress(n)` is called with the number of blocks, in stream order, that are
 /// checked without a gap; it only grows, and reaches `hi - lo + 1` when this returns `Ok`.
 /// Setting `cancel` stops the work after the pieces in flight (returns `Ok` early).
+///
+/// `place` is the request's place among the checks under way (`limits`). Without one, this
+/// takes one if a block needs checking, or fails with a retryable error when there is none.
 pub fn ensure_full_checked_ordered(
     shared: &Shared,
+    place: Option<Check>,
     lo: u32,
     hi: u32,
     reverse: bool,
@@ -304,18 +324,31 @@ pub fn ensure_full_checked_ordered(
     } else {
         (lo..=hi).collect()
     };
-    full_check_heights(shared, heights, cancel, progress)
+    full_check_heights(shared, place, heights, cancel, progress)
 }
 
 /// Like [`ensure_full_checked`], for any set of verified heights (in any order, repeats
 /// allowed): all of them in one go, fetched by up to `target_peers` peers in parallel.
 pub fn ensure_full_checked_at(
     shared: &Shared,
+    place: Option<Check>,
     mut heights: Vec<u32>,
+    cancel: &AtomicBool,
 ) -> Result<(), FullCheckError> {
     heights.sort_unstable();
     heights.dedup();
-    full_check_heights(shared, heights, &AtomicBool::new(false), |_| {})
+    full_check_heights(shared, place, heights, cancel, |_| {})
+}
+
+/// The error of a request that gets no place among the checks under way.
+pub fn no_place(e: &Refused) -> FullCheckError {
+    FullCheckError::Unavailable(format!("zwitness is busy: {e}; try again"))
+}
+
+/// True if a full-block check of these heights has something to do.
+pub fn needs_full_check(shared: &Shared, mut heights: impl Iterator<Item = u32>) -> bool {
+    let v = shared.v.read().unwrap();
+    shared.cfg.full_block_check && heights.any(|h| v.served(h).is_some_and(|b| !b.full_checked))
 }
 
 /// Write access without `write()`: a writer waiting on the lock would stop every new reader
@@ -336,6 +369,7 @@ fn write_between_readers(shared: &Shared) -> std::sync::RwLockWriteGuard<'_, Ver
 /// `progress` counts positions in `heights`.
 fn full_check_heights(
     shared: &Shared,
+    place: Option<Check>,
     heights: Vec<u32>,
     cancel: &AtomicBool,
     progress: impl Fn(u32) + Sync,
@@ -412,6 +446,13 @@ fn full_check_heights(
         }
     };
     advance(&mut w);
+    if w.queue.is_empty() {
+        return Ok(()); // all checked before: costs no peer, so it is not limited
+    }
+    let place = match place {
+        Some(p) => p,
+        None => shared.checks.try_admit(None).map_err(|e| no_place(&e))?,
+    };
     let workers = w.queue.len().min(shared.cfg.target_peers.max(1));
     let started = Instant::now();
     let check = shared.in_flight.new_check();
@@ -499,6 +540,20 @@ fn full_check_heights(
                 }
                 continue;
             }
+            // Taken after the claims, and nothing below waits for another check: a check that
+            // waits for blocks claimed here holds no turn.
+            let turn = place.turn(
+                || shared.peers.connected().min(shared.cfg.target_peers),
+                || {
+                    let w = work.lock().unwrap();
+                    w.err.is_some() || w.done[i] || cancel.load(Ordering::Relaxed)
+                },
+            );
+            let Some(_turn) = turn else {
+                // the other copy of the piece arrived, or the check ends (seen above)
+                work.lock().unwrap().running[i] -= 1;
+                continue;
+            };
             let (a, b) = (todo[0].0, todo.last().unwrap().0);
             let peer = shared
                 .peers

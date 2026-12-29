@@ -5,7 +5,7 @@
 //!          [--peers IP:PORT,...] [--no-full-block-check] [--poll-secs N]
 //!          (--no-full-block-check is for experiments: only checks 1 and 2 of the
 //!          crate docs then hold)
-//!          [--data-dir DIR]
+//!          [--data-dir DIR] [--health ADDR]
 //! ```
 //! Defaults: upstream `https://zec.rocks:443`, listen 127.0.0.1:9067, from nu7, no TLS, peers from
 //! DNS seeders.
@@ -25,6 +25,7 @@ async fn main() {
     let mut cfg = Config::mainnet("https://zec.rocks:443", Start::Nu7);
     let mut listen: SocketAddr = "127.0.0.1:9067".parse().unwrap();
     let (mut tls_cert, mut tls_key): (Option<String>, Option<String>) = (None, None);
+    let mut health: Option<SocketAddr> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -44,6 +45,18 @@ async fn main() {
                         .map(|s| s.parse().expect("peer address"))
                         .collect(),
                 )
+            }
+            "--health" => {
+                let a: SocketAddr = args
+                    .next()
+                    .expect("--health ADDR")
+                    .parse()
+                    .expect("health address");
+                if !a.ip().is_loopback() {
+                    eprintln!("--health takes a loopback address, such as 127.0.0.1:9068");
+                    std::process::exit(2);
+                }
+                health = Some(a);
             }
             "--no-full-block-check" => cfg.full_block_check = false,
             "--data-dir" => {
@@ -86,6 +99,13 @@ async fn main() {
             "[proxy] with the full-block check off, txids, nullifiers, ciphertexts and transparent data are upstream's word (only the header, merkle root and commitment checks hold): for experiments only"
         );
     }
+    let health = match health {
+        None => None,
+        Some(a) => Some(tokio::net::TcpListener::bind(a).await.unwrap_or_else(|e| {
+            eprintln!("[proxy] --health {a}: {e}");
+            std::process::exit(1);
+        })),
+    };
     let client = connect_upstream(&cfg.upstream).await.unwrap_or_else(|e| {
         eprintln!("[proxy] {e}");
         std::process::exit(1);
@@ -97,6 +117,14 @@ async fn main() {
         client.clone(),
     );
     thread::spawn(move || syncer.run());
+    if let Some(l) = health {
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            if let Err(e) = zwitness_proxy::health::serve(l, shared).await {
+                eprintln!("[proxy] health: {e}");
+            }
+        });
+    }
     let mut server = tonic::transport::Server::builder();
     match (tls_cert, tls_key) {
         (Some(c), Some(k)) => {

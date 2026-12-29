@@ -40,6 +40,7 @@ use zwitness_core::util::verify_threads;
 use zwitness_p2p::Peer;
 use zwitness_p2p::sync::{MAX_BRANCH_LEN, bootstrap, sync_from_peer_for};
 
+use crate::health::{BEHIND, ErrorKind};
 use crate::rpc::compact_tx_streamer_client::CompactTxStreamerClient;
 use crate::rpc::{BlockId, BlockRange, ChainSpec, Empty, TreeState};
 use crate::state::{Shared, StoredBlock};
@@ -81,13 +82,10 @@ pub struct Syncer {
     /// while it matched the stored blocks: dropping blocks restores the history from the
     /// newest one below instead of recomputing every root since the epoch start.
     marks: Vec<TreeMark>,
-    /// Whether upstream's tip was last seen `UPSTREAM_LAG_NOTE` or more blocks behind the P2P
+    /// Whether upstream's tip was last seen `BEHIND` or more blocks behind the P2P
     /// header tip (logged when this changes).
     upstream_behind: bool,
 }
-
-/// Blocks upstream's tip may be behind the P2P header tip before the log says so.
-const UPSTREAM_LAG_NOTE: u32 = 3;
 
 /// Least number of peers asked for the block a commitment check needs (see
 /// `check_commitments`); the target number of peers when that is larger.
@@ -121,12 +119,43 @@ impl Source {
     }
 }
 
+/// Why a sync round stopped: the message for the log, and its kind for the health report.
+#[derive(Debug)]
+pub struct SyncError {
+    pub kind: ErrorKind,
+    pub msg: String,
+}
+
+impl SyncError {
+    fn new(kind: ErrorKind, msg: impl Into<String>) -> Self {
+        SyncError {
+            kind,
+            msg: msg.into(),
+        }
+    }
+}
+
+/// Upstream did not answer.
+fn no_answer(msg: String) -> SyncError {
+    SyncError::new(ErrorKind::UpstreamUnavailable, msg)
+}
+
+/// Data failed a check.
+fn rejected(msg: String) -> SyncError {
+    SyncError::new(ErrorKind::DataRejected, msg)
+}
+
+/// What is neither upstream's, a peer's nor the data's doing.
+fn internal(msg: impl Into<String>) -> SyncError {
+    SyncError::new(ErrorKind::Internal, msg)
+}
+
 /// Why storing a batch stopped.
 enum StoreStop {
     /// A block failed a check (it and everything after it were not stored).
     Rejected(String),
     /// Anything else (no peer for a commitment check, ...); try again later.
-    Other(String),
+    Other(SyncError),
 }
 
 fn display_hex(h: [u8; 32]) -> String {
@@ -187,20 +216,22 @@ impl Syncer {
         });
         loop {
             if let Err(e) = self.round() {
-                eprintln!("[sync] {e}");
-                self.shared.v.write().unwrap().last_error = Some(e);
+                eprintln!("[sync] {}", e.msg);
+                self.shared.v.write().unwrap().last_error = Some(e.msg);
             }
             thread::sleep(self.shared.cfg.poll);
         }
     }
 
-    pub fn round(&mut self) -> Result<(), String> {
+    pub fn round(&mut self) -> Result<(), SyncError> {
         let r = self.round_inner();
+        let kind = r.as_ref().map(|_| ()).map_err(|e| e.kind);
+        self.shared.health.round_ended(kind);
         self.save_blocks();
         r
     }
 
-    fn round_inner(&mut self) -> Result<(), String> {
+    fn round_inner(&mut self) -> Result<(), SyncError> {
         self.read_block_file();
         self.sync_headers()?;
         self.handle_reorg()?;
@@ -362,7 +393,7 @@ impl Syncer {
             })
     }
 
-    fn sync_headers(&mut self) -> Result<(), String> {
+    fn sync_headers(&mut self) -> Result<(), SyncError> {
         if self.chain.is_none()
             && let Some(store) = self.store.as_mut()
         {
@@ -396,7 +427,7 @@ impl Syncer {
         if self.chain.is_none() {
             let cp = self.shared.cfg.checkpoint;
             for _ in 0..pool.connected().max(1) {
-                let Some(mut p) = pool.take(Duration::from_secs(1)) else {
+                let Some(mut p) = pool.take_first(&[], Duration::from_secs(1)) else {
                     break;
                 };
                 match bootstrap(&mut p, &cp) {
@@ -416,21 +447,25 @@ impl Syncer {
                 }
             }
         }
-        let chain = self
-            .chain
-            .as_mut()
-            .ok_or("no P2P peer could provide the checkpoint headers")?;
+        let chain = self.chain.as_mut().ok_or_else(|| {
+            SyncError::new(
+                ErrorKind::NoPeer,
+                "no P2P peer could provide the checkpoint headers",
+            )
+        })?;
         // turns, so that one slow peer does not set the pace of a long sync
         let mut more = true;
         while more {
             more = false;
             for _ in 0..pool.connected() {
-                let Some(mut p) = pool.take(Duration::from_secs(1)) else {
+                // busy peers come back after a piece of a full-block check
+                let Some(mut p) = pool.take_first(&[], self.shared.cfg.peer_timeout) else {
                     break;
                 };
                 let t0 = Instant::now();
                 match sync_from_peer_for(&mut p, chain, HEADER_TURN) {
                     Ok(r) => {
+                        self.shared.health.peer_answered(p.addr);
                         more |= r.more;
                         if r.added >= 1_000 {
                             eprintln!(
@@ -474,6 +509,7 @@ impl Syncer {
         {
             eprintln!("[store] {e}");
         }
+        self.shared.health.header_tip(chain.tip().hash());
         let snapshot = Arc::new(chain.clone());
         let start = self.start;
         let mut v = self.shared.v.write().unwrap();
@@ -495,7 +531,7 @@ impl Syncer {
 
     /// Drops a stored block that failed the full-block check (and the blocks after it), so it
     /// is fetched from upstream again instead of failing every request that covers it.
-    fn drop_bad_block(&mut self) -> Result<(), String> {
+    fn drop_bad_block(&mut self) -> Result<(), SyncError> {
         let start = self.start;
         let bad = {
             let mut v = self.shared.v.write().unwrap();
@@ -520,7 +556,7 @@ impl Syncer {
         self.restore_history()
     }
 
-    fn handle_reorg(&mut self) -> Result<(), String> {
+    fn handle_reorg(&mut self) -> Result<(), SyncError> {
         let start = self.start;
         let chain = self.chain.as_ref().unwrap();
         let fork = {
@@ -552,7 +588,7 @@ impl Syncer {
     }
 
     /// Starts the note trees and the history from the upstream tree state at activation - 1.
-    fn ensure_history(&mut self) -> Result<(), String> {
+    fn ensure_history(&mut self) -> Result<(), SyncError> {
         if self.history.is_some() {
             return Ok(());
         }
@@ -566,13 +602,18 @@ impl Syncer {
                         height: (a - 1) as u64,
                         hash: vec![],
                     }))
-                    .map_err(|e| format!("upstream GetTreeState({}): {e}", a - 1))?
+                    .map_err(|e| no_answer(format!("upstream GetTreeState({}): {e}", a - 1)))?
                     .into_inner();
                 (ts, "upstream")
             }
         };
         let chain = self.chain.as_ref().unwrap();
-        let parent = display_hex(chain.get(a).ok_or("activation header missing")?.prev_hash());
+        let parent = display_hex(
+            chain
+                .get(a)
+                .ok_or_else(|| internal("activation header missing"))?
+                .prev_hash(),
+        );
         let checked = if ts.network != "main" || ts.height != (a - 1) as u64 || ts.hash != parent {
             Err(format!(
                 "{src} TreeState at {} does not name the parent of the verified activation block (network {}, height {}, hash {})",
@@ -597,7 +638,7 @@ impl Syncer {
                         eprintln!("[store] {e}");
                     }
                 }
-                return Err(e);
+                return Err(rejected(e));
             }
         };
         self.marks = vec![h.mark()];
@@ -637,7 +678,7 @@ impl Syncer {
     /// the blocks after it (the roots of earlier blocks are the stored ones, computed when they
     /// were appended); rebuilt from the start when no mark fits or the restore fails. Either way
     /// the result is the history of the stored blocks, which the next commitment check covers.
-    fn restore_history(&mut self) -> Result<(), String> {
+    fn restore_history(&mut self) -> Result<(), SyncError> {
         let t0 = Instant::now();
         let start = self.start;
         let restored = {
@@ -692,14 +733,17 @@ impl Syncer {
                     {
                         eprintln!("[store] {e}");
                     }
-                    format!("{e}; stored blocks and starting tree state dropped, starting over")
+                    internal(format!(
+                        "{}; stored blocks and starting tree state dropped, starting over",
+                        e.msg
+                    ))
                 })
             }
         }
     }
 
     /// Rebuilds the history from the start tree and the stored blocks.
-    fn rebuild_history(&mut self) -> Result<(), String> {
+    fn rebuild_history(&mut self) -> Result<(), SyncError> {
         // on any error below there is no history (the old one no longer fits the blocks)
         self.history = None;
         self.marks.clear();
@@ -713,7 +757,7 @@ impl Syncer {
             &ts.orchard_tree,
             &ts.ironwood_tree,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| internal(e.to_string()))?;
         let chain = self.chain.as_ref().unwrap();
         let mut marks = vec![h.mark()];
         let mut i = 0;
@@ -721,7 +765,7 @@ impl Syncer {
             let height = self.start + i as u32;
             if h.at_epoch_end() {
                 // the boundary was checked when these blocks were first stored
-                h = h.next_epoch().map_err(|e| e.to_string())?;
+                h = h.next_epoch().map_err(|e| internal(e.to_string()))?;
                 marks = vec![h.mark()];
             }
             let branch = branch_id_at(height);
@@ -737,7 +781,7 @@ impl Syncer {
             let (res, err) = h.append_many(&refs, verify_threads());
             if let Some(e) = err {
                 let at = refs.get(res.len()).map_or(height, |r| r.0);
-                return Err(format!("rebuild at {at}: {e}"));
+                return Err(internal(format!("rebuild at {at}: {e}")));
             }
             marks.push(h.mark());
         }
@@ -778,7 +822,7 @@ impl Syncer {
             let Some(mut p) = self
                 .shared
                 .peers
-                .take_except(&tried, Duration::from_secs(30))
+                .take_first(&tried, Duration::from_secs(30))
             else {
                 break;
             };
@@ -803,7 +847,7 @@ impl Syncer {
 
     /// Checks the header right after the last stored block against the history (and, before
     /// anything is served, the first block: [`Self::check_first_block`]).
-    fn check_commitments(&mut self) -> Result<(), String> {
+    fn check_commitments(&mut self) -> Result<(), SyncError> {
         let chain = self.chain.as_ref().unwrap();
         let (tip, checked) = {
             let v = self.shared.v.read().unwrap();
@@ -817,7 +861,10 @@ impl Syncer {
             return Ok(());
         }; // wait for the next header
         let hash = next.hash();
-        let history = self.history.as_ref().ok_or("history not started")?;
+        let history = self
+            .history
+            .as_ref()
+            .ok_or_else(|| internal("history not started"))?;
         // The authDataRoot comes from a peer's copy of block tip + 1, and v5+ txids do not
         // cover auth data (signatures, proofs, scripts): a peer can send the right header and
         // txids with altered auth data. So a copy that makes the check pass settles it (no
@@ -836,7 +883,7 @@ impl Syncer {
             let Some(mut p) = self
                 .shared
                 .peers
-                .take_except(&tried, Duration::from_secs(30))
+                .take_first(&tried, Duration::from_secs(30))
             else {
                 break;
             };
@@ -897,14 +944,23 @@ impl Syncer {
             }
         }
         let Some(verdict) = verdict else {
-            return Err(format!(
-                "commitment check of block {} not settled (no copy passed; {n_failed} of {connected} connected peers sent one that fails): {last}",
-                tip + 1
+            let kind = if n_failed == 0 {
+                ErrorKind::NoPeer
+            } else {
+                ErrorKind::CheckUnsettled
+            };
+            return Err(SyncError::new(
+                kind,
+                format!(
+                    "commitment check of block {} not settled (no copy passed; {n_failed} of {connected} connected peers sent one that fails): {last}",
+                    tip + 1
+                ),
             ));
         };
         let (verdict, what) = match verdict {
             Ok(()) if checked.is_none() => (
-                self.check_first_block()?,
+                self.check_first_block()
+                    .map_err(|e| SyncError::new(ErrorKind::NoPeer, e))?,
                 format!("do not fit the P2P full block {}", self.start),
             ),
             v => (
@@ -918,6 +974,7 @@ impl Syncer {
         match verdict {
             Ok(()) => {
                 self.shared.v.write().unwrap().checked_tip = Some(tip);
+                self.shared.health.served_advanced();
                 Ok(())
             }
             Err(e) => {
@@ -944,10 +1001,10 @@ impl Syncer {
                 } else {
                     self.restore_history()?;
                 }
-                Err(format!(
+                Err(rejected(format!(
                     "UPSTREAM DATA REJECTED: {e}. Blocks {}..={tip} (from upstream or the data dir), or the starting tree state, {what}; dropped, serving stays at {checked:?}",
                     back + 1
-                ))
+                )))
             }
         }
     }
@@ -955,30 +1012,30 @@ impl Syncer {
     /// Fetches, verifies and stores new compact blocks up to the upstream tip or the block below
     /// the newest header, whichever is lower.
     /// Blocks read from the block file come first and get exactly the same checks.
-    fn fetch_blocks(&mut self) -> Result<(), String> {
+    fn fetch_blocks(&mut self) -> Result<(), SyncError> {
         if !self.disk.is_empty() {
             self.store_from_disk()?;
         }
         let mut client = self.client.clone();
         let latest = self
             .wait_upstream(client.get_latest_block(ChainSpec {}))
-            .map_err(|e| format!("upstream GetLatestBlock: {e}"))?
+            .map_err(|e| no_answer(format!("upstream GetLatestBlock: {e}")))?
             .into_inner();
         let info = self
             .wait_upstream(client.get_lightd_info(Empty {}))
-            .map_err(|e| format!("upstream GetLightdInfo: {e}"))?
+            .map_err(|e| no_answer(format!("upstream GetLightdInfo: {e}")))?
             .into_inner();
         if info.chain_name != "main" {
-            return Err(format!(
+            return Err(rejected(format!(
                 "upstream serves chain {:?}, not mainnet",
                 info.chain_name
-            ));
+            )));
         }
         let header_tip = self.chain.as_ref().unwrap().tip_height();
         // Blocks come from upstream only: when it lags, the proxy stays at its last verified
         // block (GetLightdInfo shows the header tip as the estimated height).
         let behind = header_tip.saturating_sub(latest.height as u32);
-        if (behind >= UPSTREAM_LAG_NOTE) != self.upstream_behind {
+        if (behind >= BEHIND) != self.upstream_behind {
             self.upstream_behind = !self.upstream_behind;
             if self.upstream_behind {
                 eprintln!(
@@ -1024,8 +1081,9 @@ impl Syncer {
             // Read at most the blocks asked for, and store them whenever STREAM_BATCH_BYTES
             // have arrived: a misbehaving upstream cannot make the proxy hold more than that.
             let first = h;
-            let up_err =
-                move |e: tonic::Status| format!("upstream GetBlockRange({first}..={end}): {e}");
+            let up_err = move |e: tonic::Status| {
+                no_answer(format!("upstream GetBlockRange({first}..={end}): {e}"))
+            };
             let t0 = Instant::now();
             let mut s = self
                 .wait_upstream(client.get_block_range(range))
@@ -1063,22 +1121,23 @@ impl Syncer {
                 t.download += t0.elapsed();
                 self.store_queue(&mut h, end, &mut queue, Source::Upstream, &mut t)
                     .map_err(|s| match s {
-                        StoreStop::Rejected(m) | StoreStop::Other(m) => m,
+                        StoreStop::Rejected(m) => rejected(m),
+                        StoreStop::Other(e) => e,
                     })?;
                 if slow && h <= end {
-                    return Err(format!(
+                    return Err(no_answer(format!(
                         "upstream GetBlockRange({first}..={end}) is slow: at {h} after {} s; the rest in the next round",
                         self.shared.cfg.upstream_stall.as_secs()
-                    ));
+                    )));
                 }
                 if ended || h > end {
                     break;
                 }
             }
             if h <= end {
-                return Err(format!(
+                return Err(no_answer(format!(
                     "upstream GetBlockRange stopped early at {h} (asked up to {end})"
-                ));
+                )));
             }
             if t.blocks >= 20_000 || (h > target && t.blocks >= 1_000) {
                 eprintln!(
@@ -1098,7 +1157,7 @@ impl Syncer {
     /// Checks and stores the blocks read from the block file, in pieces of 1000, with the
     /// same code as blocks from upstream. A block that fails a check is cut from the file with
     /// everything after it; those heights then come from upstream.
-    fn store_from_disk(&mut self) -> Result<(), String> {
+    fn store_from_disk(&mut self) -> Result<(), SyncError> {
         let t_all = *self.disk_progress.1.get_or_insert_with(Instant::now);
         let mut t = Timing::default();
         loop {
@@ -1141,7 +1200,9 @@ impl Syncer {
                 Ok(()) => {}
                 Err(StoreStop::Rejected(m)) => {
                     self.forget_disk_blocks_from(h);
-                    return Err(format!("{m}; from here on blocks come from upstream"));
+                    return Err(rejected(format!(
+                        "{m}; from here on blocks come from upstream"
+                    )));
                 }
                 Err(StoreStop::Other(m)) => {
                     // try the rest again next round
@@ -1217,17 +1278,17 @@ impl Syncer {
                 }
                 self.check_commitments().map_err(StoreStop::Other)?;
                 if self.shared.v.read().unwrap().checked_tip != Some(*h - 1) {
-                    return Err(StoreStop::Other(format!(
+                    return Err(StoreStop::Other(internal(format!(
                         "epoch ending at {} is not checked yet",
                         *h - 1
-                    )));
+                    ))));
                 }
                 let next = self
                     .history
                     .as_ref()
                     .unwrap()
                     .next_epoch()
-                    .map_err(|e| StoreStop::Other(e.to_string()))?;
+                    .map_err(|e| StoreStop::Other(internal(e.to_string())))?;
                 eprintln!(
                     "[sync] epoch ending at {} matches the commitment in activation block {}; next epoch starts",
                     *h - 1,

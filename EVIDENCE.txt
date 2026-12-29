@@ -1,13 +1,88 @@
 EVIDENCE
 No outside audit has been done. The author ran everything here, with AI assistance.
 
-There are two versions in this file. The project was called vlc-proxy until 2026-12-28 and was then
-renamed to zwitness. The tests and checks were run again after the rename. The wallet comparison, the
-kill test and the measurements were not: they belong to the earlier version.
+There are three versions in this file, the newest first. The parts about the older two are as they
+were written for those versions; only their headings were changed later.
 
-PART 1: THIS VERSION (zwitness), 2026-12-28
+PART 0: THIS VERSION (health report, limits on checks), 2026-12-29
 
 Source, as git object ids (compare with: git ls-tree HEAD)
+  zwitness-core    9c4d5575f9a4669e1ecb821a96a9169f268b4a30
+  zwitness-p2p     dec7371e9b21ef5d6cb1aad4f7f75c70d914cf1c
+  zwitness-proxy   3f49860565a0e72be85fbd5c92ea9104ef194328
+  tools            48b4174207b03ac52da54571379d2a23de6143a0
+  Cargo.lock       a479c4ecf2f14791c41e531c2294b64105d88c4b
+  .github          35d6b92d61fcb8c9d3fa0dc164d6973aeeaad6fd
+Built with 1.97.1, SHA-256 of the program:
+  999948317446f9c4af76becc5ab1291b002b351d55991fe102c7c8addd70b962
+Same machine and compilers as in part 1. The rules that decide whether data is right did not change:
+zwitness-core, zwitness-p2p and Cargo.lock are those of part 1.
+
+Tests and checks
+- 155 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
+  clippy with -D warnings (1.100.1 and 1.91.0) and doc with -D warnings gave no warnings.
+- The steps of .github/workflows/checks.yml were run on the machine above from a clean clone with
+  empty Rust and cargo directories, without network after the download step, and passed. That was
+  before two tests were added and two changed. The workflow has not run on GitHub.
+- 16 trials in which one rule of the new code was removed or changed on purpose: a test failed in each.
+  At first one was missed (turns given in order of arrival) and two ended in a timeout instead of a
+  failed test; the tests were extended and those trials repeated.
+- The new tests were repeated 4 times on two processor cores: no failure.
+
+Load, with fake peers on the same machine [test], old program 7 runs, new program 6 runs
+                                                      before           after
+  header requests per second while 12 wallets keep
+    two peers busy (8 to 10 when idle)                0.0 to 1.0       5.3 to 6.3
+  1 wallet, 30 blocks                                 0.48 to 0.50 s   0.49 to 0.91 s
+  8 wallets, the same 30 blocks                       0.48 to 0.61 s   0.49 to 0.70 s
+  30 wallets, a different block each                  0.77 to 0.84 s   0.45 to 0.57 s
+  600 requests for a block that no peer sends (3 runs before, 2 after):
+    more threads than before                          994              44 to 47
+    a block checked before is then answered           not in 10 s      in 0.01 s
+    8 s after all 600 have left                       994 threads      13 to 16 threads
+Slow single runs of the new program happened while other tests ran on the machine.
+
+Fresh wallet comparison [test], one run
+The same method as in part 2, with a new data directory and two new wallets, zcash-devtool 952200c3,
+birthday 3,543,405. At height 3,726,077: 182,673 block rows in each wallet, 0 differ; 524, 524 and 523
+common checkpoints, 0 moved; roots at 3,543,696 and 3,726,077 present and equal in all three pools.
+It took longer than the run in part 2: 446 s until near the tip (165 s then) and 332 s for the first
+wallet sync (219 s then); peak memory 2.06 GB. The first number has a known cause, two slow peers for
+the whole header sync (LIMITS.txt, PEERS); tests also ran on the machine at that time. The second was
+not explained by itself: another program was using the network. So old and new were run in turn:
+  one Zkool sync of 36,100 blocks, each on a copy of the same data without stored digests
+    before   48.0, 34.0 and 16.7 s
+    after    31.4, 23.9 and 23.3 s
+Different peers and times explain more of this than the program does. It shows no slowdown and proves
+no speed-up.
+
+Another wallet's sync engine [test]
+Zkool's example sync_bench (https://github.com/hhanh00/zkool2, commit 56c26ec3) with its public test
+words, no funds, no window, a new wallet each time. At that commit the example does not choose a
+connection type and cannot reach any server; one line, .set_transport(0), was added to the local copy.
+  birthday 3,685,000, through zwitness      synced to 3,726,030, 41,031 blocks, 22.2 s (4.2 s directly)
+  birthday 3,544,000, through zwitness      synced to 3,726,130, 182,131 blocks, 14.7 s, nearly all
+                                            checked before (12.8 s directly)
+  6 wallets at once, other birthdays        all synced, 14 to 33 s
+  birthday 3,543,405                        failed: Zkool starts at 3,543,001, below the first height
+  birthday 3,400,000                        failed with zwitness's message about the first height
+  zwitness stopped 2 s into a sync          the wallet reported an error, not a finished sync; a new
+                                            sync after a restart passed
+Only the sync was tried: not the application, not balances, and not whether the same wallet goes on
+after an error.
+
+A failed trial
+A restart at the moment of the stop signal ended with "Address already in use". The old process keeps
+its addresses until it has gone (0.14 to 0.25 s in four trials). See STOP in USAGE.txt.
+
+PART 1 AND PART 2
+The project was called vlc-proxy until 2026-12-28 and was then renamed to zwitness. The tests and
+checks were run again after the rename. The wallet comparison, the kill test and the measurements were
+not: they belong to the earlier version.
+
+PART 1: THE FIRST PUBLISHED VERSION (zwitness, commit c3db3148), 2026-12-28
+
+Source, as git object ids (compare with: git ls-tree c3db3148)
   zwitness-core    9c4d5575f9a4669e1ecb821a96a9169f268b4a30
   zwitness-p2p     dec7371e9b21ef5d6cb1aad4f7f75c70d914cf1c
   zwitness-proxy   7f0728774030faf4a192c7e20bbb144018ae0f74

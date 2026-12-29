@@ -24,16 +24,45 @@ peers from DNS seeders.
     --peers IP:PORT,...     only these peers
     --tls-cert, --tls-key   PEM files, both or neither
     --poll-secs N           time between rounds
+    --health ADDR           health report over HTTP, off by default (see HEALTH)
 There is no --help option; this list is complete except for --no-full-block-check (SCOPE.txt).
 Until the first blocks are verified, wallet calls return UNAVAILABLE. Try again later. Then point
 the wallet at the proxy, for example:
     zcash-devtool wallet -w WALLET_DIR sync -s 127.0.0.1:9067
 The wallet's birthday must be 3,543,405 or later (3,685,000 with --from nu8).
 
+HEALTH
+With --health 127.0.0.1:9068 the proxy answers
+    curl http://127.0.0.1:9068/health
+with one line of JSON. Only a loopback address is accepted, and there is no login: every program on
+the computer can read it. It holds heights, ages, counts and fixed words, and nothing about wallets,
+their requests, peer addresses or the server.
+    state      starting   nothing is served yet
+               working    no reason below applies
+               lagging    blocks are served but may be old
+               error      the last sync round failed; blocks verified before are still served
+    reasons    nothing_served, last_round_failed,
+               no_usable_peer            no connected peer answered for headers in the last 5 minutes
+               served_behind_headers     3 or more blocks between the two heights
+               newest_header_old         its time is more than 10 minutes ago
+               newest_header_in_future   its time is more than 10 minutes ahead of this computer
+               header_tip_unchanged      no new header for more than 10 minutes
+    header_tip, served_tip, behind       the newest checked header, the newest served block
+    newest_header_age_s                  by the computer's clock; negative if ahead of it
+    header_tip_unchanged_s, served_tip_unchanged_s
+    peers_connected, peers_usable
+    last_error                           kind and age; kept after recovery. Kinds: no_peer,
+                                         upstream_unavailable, data_rejected, check_unsettled, internal
+    checks                               full-block checks: requests under way and waiting, pieces
+                                         under way and waiting, requests refused since the start
+The HTTP status is 200 in every state. A state is not a promise: see LIMITS.txt.
+
 STOP
 Press Ctrl-C, or send SIGTERM to the process id you started. If a script started it in the
 background, use SIGTERM: the shell may make it ignore Ctrl-C. There is no special shutdown step. A
 record that was being written is cut off at the next start and fetched again.
+Wait until the process has gone before starting it again: its addresses stay taken for a moment (0.1
+to 0.3 s in four trials), and a start in that moment ends with an error.
 
 DATA DIRECTORY
 Three files: headers, compact blocks, and digest data for full-block checks. At height 3,722,228
@@ -51,9 +80,15 @@ TESTS
     cargo +1.100.1 clippy --workspace --all-targets --locked -- -D warnings
     cargo +1.91.0 clippy --workspace --all-targets --locked -- -D warnings
     RUSTDOCFLAGS="-D warnings" cargo +1.100.1 doc --workspace --no-deps --locked
-Expected: exit code 0 for each, and 132 tests passed. The tests need no network: they use recorded
+Expected: exit code 0 for each, 155 tests passed and 1 ignored. The ignored one, measure_load, prints
+what many requests at once cost. The tests need no network: they use recorded
 mainnet blocks and fake peers and servers. Use a separate CARGO_TARGET_DIR for each copy of the
 source you compare.
+
+The same checks are in .github/workflows/checks.yml.
+After changing a file, renew MANIFEST.sha256 with
+    python3 -I tools/repo_check.py --write
+Without --write it checks the list and the links in README.md.
 
 COMPARING TWO WALLETS
 The scripts in tools/ compare a wallet synced through the proxy with one synced directly.
@@ -73,7 +108,8 @@ EXIT CODES
   wallet_gate.py, same_height.sh    0 all checks passed; 1 a difference, a missing root, or the
                                     heights never met; 2 the check could not run
   gate_selftest.py                  0 every case as expected; 1 otherwise
-  zwitness                          1 server or TLS file unusable at start; 2 wrong option;
+  zwitness                          1 server, TLS file or health address unusable at start;
+                                    2 wrong option;
                                     101 invalid option value or the listen address is taken.
                                     After Ctrl-C or SIGTERM a shell shows 130 or 143.
 A passing comparison covers block rows, checkpoint positions and note commitment tree roots. It says

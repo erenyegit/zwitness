@@ -1,0 +1,124 @@
+# The same checks as before a release, on a clean machine. They use no secret, no wallet and no
+# Zcash network: the tests talk to fake peers and a fake server on localhost. `cargo fetch` is
+# the last step that needs the internet; cargo is offline after it.
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+  # line numbers in panics are enough here, and the build is much smaller
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: test (Rust ${{ matrix.rust }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ["1.97.1", "1.91.0"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Downloaded sources only, checked by cargo against the hashes in Cargo.lock. Compiled
+      # output is not cached: nothing built from another source or by another compiler can end
+      # up in a run.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: crates-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+          protoc --version
+      - name: Install Rust
+        run: |
+          rustup toolchain install ${{ matrix.rust }} --profile minimal --no-self-update
+          rustup default ${{ matrix.rust }}
+          rustc -vV
+      - name: Fetch dependencies
+        run: |
+          cargo fetch --locked
+          echo CARGO_NET_OFFLINE=true >> "$GITHUB_ENV"
+      - name: Build the tests
+        run: cargo test --workspace --locked --no-run
+      - name: Run the tests
+        timeout-minutes: 10
+        run: cargo test --workspace --locked
+
+  lint:
+    name: format, clippy, docs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: crates-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+          protoc --version
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy --no-self-update
+          rustup toolchain install 1.91.0 --profile minimal --component clippy --no-self-update
+      - name: Format
+        run: cargo +1.100.1 fmt --all -- --check
+      - name: Fetch dependencies
+        run: |
+          cargo +1.100.1 fetch --locked
+          echo CARGO_NET_OFFLINE=true >> "$GITHUB_ENV"
+      - name: Clippy 1.100.1
+        run: cargo +1.100.1 clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clippy 1.91.0
+        run: cargo +1.91.0 clippy --workspace --all-targets --locked -- -D warnings
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo +1.100.1 doc --workspace --no-deps --locked
+
+  files:
+    name: file list, links, tool self-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Manifest and links
+        run: python3 -I tools/repo_check.py
+      - name: Self-test of the wallet gate, absolute path
+        run: python3 -I tools/gate_selftest.py "$RUNNER_TEMP/selftest"
+      - name: Self-test of the wallet gate, relative path
+        run: |
+          cd "$RUNNER_TEMP"
+          python3 -I "$GITHUB_WORKSPACE/tools/gate_selftest.py" selftest-relative
