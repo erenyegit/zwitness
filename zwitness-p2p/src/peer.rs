@@ -251,26 +251,58 @@ impl Peer {
     /// ([`codec::GETDATA_SENT_BYTES_LIMIT`]); skipped hashes are requested again. Every received
     /// block resets the timeout, and every round delivers at least one block, so this ends.
     pub fn fetch_blocks(&mut self, hashes: &[[u8; 32]], depth: usize) -> Result<Vec<Vec<u8>>> {
-        use std::collections::{HashMap, VecDeque};
+        let mut got = std::collections::HashMap::new();
+        let put = |h, b| {
+            got.insert(h, b);
+            Ok(())
+        };
+        self.fetch_blocks_into(hashes, depth, |_| true, put)?;
+        hashes
+            .iter()
+            .map(|h| {
+                got.get(h)
+                    .cloned()
+                    .ok_or_else(|| Error::Malformed("a requested block is missing".into()))
+            })
+            .collect()
+    }
+
+    /// Like [`Self::fetch_blocks`], for blocks that another peer may bring as well. `wanted` is
+    /// asked about each block right before it is requested, and what it does not want is left
+    /// out. `put` gets each block as it arrives (at most once each); an error from it ends the
+    /// fetch. The answers to requests already sent (at most `depth`) are always read, so that
+    /// the connection can be used for the next request.
+    pub fn fetch_blocks_into(
+        &mut self,
+        hashes: &[[u8; 32]],
+        depth: usize,
+        wanted: impl Fn(&[u8; 32]) -> bool,
+        mut put: impl FnMut([u8; 32], Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        use std::collections::{HashSet, VecDeque};
         struct Sent {
             hashes: Vec<[u8; 32]>,
             bytes: usize,
         }
         let depth = depth.max(1);
         let mut todo: VecDeque<[u8; 32]> = hashes.iter().copied().collect();
-        let mut got: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
+        let mut got: HashSet<[u8; 32]> = HashSet::new();
         let mut sent: VecDeque<Sent> = VecDeque::new();
         let mut deadline = Instant::now() + self.timeout;
         // puts the hashes of a finished request that did not arrive back at the front
-        let requeue = |r: Sent, todo: &mut VecDeque<[u8; 32]>, got: &HashMap<[u8; 32], Vec<u8>>| {
+        let requeue = |r: Sent, todo: &mut VecDeque<[u8; 32]>, got: &HashSet<[u8; 32]>| {
             for h in r.hashes.into_iter().rev() {
-                if !got.contains_key(&h) && !todo.contains(&h) {
+                if !got.contains(&h) && !todo.contains(&h) {
                     todo.push_front(h);
                 }
             }
         };
         loop {
-            while sent.len() < depth && !todo.is_empty() {
+            while sent.len() < depth {
+                todo.retain(&wanted);
+                if todo.is_empty() {
+                    break;
+                }
                 let n = todo.len().min(codec::GETDATA_MAX_BLOCK_COUNT);
                 let hs: Vec<[u8; 32]> = todo.drain(..n).collect();
                 self.send("getdata", &codec::inv_payload(MSG_BLOCK, &hs))?;
@@ -280,13 +312,13 @@ impl Peer {
                 });
             }
             if sent.is_empty() {
-                break;
+                return Ok(());
             }
             let (cmd, payload) = self.recv(deadline)?;
             match cmd.as_str() {
                 "block" if payload.len() >= HEADER_SIZE => {
                     let h = sha256d(&payload[..HEADER_SIZE]);
-                    if got.contains_key(&h) {
+                    if got.contains(&h) {
                         continue;
                     }
                     let Some(pos) = sent.iter().position(|r| r.hashes.contains(&h)) else {
@@ -299,9 +331,10 @@ impl Peer {
                     }
                     let r = sent.front_mut().unwrap();
                     r.bytes += payload.len();
-                    got.insert(h, payload);
+                    got.insert(h);
+                    put(h, payload)?;
                     deadline = Instant::now() + self.timeout;
-                    let complete = r.hashes.iter().all(|x| got.contains_key(x));
+                    let complete = r.hashes.iter().all(|x| got.contains(x));
                     if complete || r.bytes >= codec::GETDATA_SENT_BYTES_LIMIT {
                         let r = sent.pop_front().unwrap();
                         requeue(r, &mut todo, &got);
@@ -319,14 +352,6 @@ impl Peer {
                 _ => {}
             }
         }
-        hashes
-            .iter()
-            .map(|h| {
-                got.get(h)
-                    .cloned()
-                    .ok_or_else(|| Error::Malformed("a requested block is missing".into()))
-            })
-            .collect()
     }
 
     /// The serialized block with this hash. Not verified here.

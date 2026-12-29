@@ -5,16 +5,18 @@ There are three versions in this file, the newest first. The parts about the old
 were written for those versions; only their headings were changed later.
 
 PART 0: THIS VERSION (health report, limits on checks, UTXO requests, rejected blocks, address
-histories, answers from another branch), 2026-12-30
+histories, answers from another branch, shared last pieces), 2026-12-30
 
 Source, as git object ids (compare with: git ls-tree HEAD)
   zwitness-core    382d9478bd2fa6e589e23d90e1027eac41520dc6
-  zwitness-p2p     0e42f848c01468eb89e346e70b13e86411cca919
-  zwitness-proxy   8fb013de1785a4f315ec6a7bf047930dd1d30bce
+  zwitness-p2p     7e4364102b38740978dc37c03f8cac703e0dae14
+  zwitness-proxy   d4987d5c393f87151e1eec1913fe153e7d351501
   tools            48b4174207b03ac52da54571379d2a23de6143a0
   Cargo.lock       866365207882be241bfa0f8da6c4f4f689d0a1cc
   .github          35d6b92d61fcb8c9d3fa0dc164d6973aeeaad6fd
 Each result below names what it was made with if that is an earlier version:
+  1f4d508   the version before two peers shared the last pieces of a range; its program:
+            669d0600352365c39a209859131e12732496b4b9d667571f2ee0b77980c9f9d7
   1a911a4   this version before hashes were compared as bytes and the depth limit was described anew
   aaae563   the version before the change to answers from another branch
   3d0c249   the version before that, before a last change to comments, texts and one test
@@ -35,11 +37,11 @@ and one that only tests are built with (history::inside_epoch), and zwitness-p2p
 peer had more headers.
 
 Tests and checks
-- 179 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
+- 181 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
   clippy with -D warnings (1.100.1 and 1.91.0) and doc with -D warnings gave no warnings.
 - The steps of .github/workflows/checks.yml were run on the machine above from a clean clone with
   empty Rust and cargo directories, without network after the download step, and passed. That was
-  before twenty-six tests were added and seven changed. This is not a run on GitHub: those are shown there,
+  before twenty-eight tests were added and nine changed. This is not a run on GitHub: those are shown there,
   at the commit and the pull request, and are not repeated here.
 - [04803c5, not repeated] 16 trials in which one rule of the health report and of the limits was removed
   or changed on purpose: a test failed in each. At first one was missed (turns given in order of
@@ -49,6 +51,75 @@ Tests and checks
   given out: a test failed in each. At first one was missed (another peer goes on where one broke off);
   a test was added.
 - [9dbbdc1] The tests of that version were repeated 4 times on two processor cores: no failure.
+
+Where the time and data of a first sync go, version 1f4d508 [one run on mainnet, 2026-12-29]
+A new data directory from NU7 and a new, empty wallet: zcash-devtool 952200c3, view-only, birthday
+3,543,405, up to 3,729,187, 185,783 blocks. The program had counters added for this; what it does was
+not changed. Bytes are those of the TCP connections, TLS included, IP and TCP headers not.
+  preparation            252 s, 451 s of CPU, 498 MB received
+    headers              174 s, 276 MB in 1,166 requests, one peer at a time; checking the same headers
+                         again from disk took 5.5 s, so nearly all of it is waiting for peers
+    compact blocks       10 s, 221 MB from the server
+    trees and history    62 s
+  first wallet sync      275 s, 169 s of CPU for zwitness, 3,865 MB received from peers
+    checks               231 s in 19 requests of 10,000 blocks; the wallet's own work is the rest
+    not used             492 MB in 93 second copies of the last pieces of a range. The wallet's requests
+                         waited 40 s for copies that were no longer needed
+  highest memory use     2.02 GB, and 1.63 GB afterwards; data directory 553 MB
+  8 minutes at the tip   18 new blocks, 8 syncs of 0.3 to 1.2 s, 0.6 MB from peers, 1.8 s of CPU.
+                         12 of the 13 blocks fetched for the commitment check were fetched again for
+                         the wallet, 0.12 MB
+  a new wallet later     85, 81, 85 s; the same wallet directly 98, 93, 80 s, in turn. The first of the
+                         three ran next to another test
+  restart, 3 times       62.5, 58.2 and 57.0 s until ready, 247 to 286 s of CPU, 0.1 MB received
+The README's figures are from another version, day and range, and with other peers. The two runs do not
+show which version is faster.
+
+Two peers share the last pieces of a range [test]
+When no piece of 64 blocks is left to hand out, a second peer is given a piece that is still under way.
+In commit 1f4d508 and before it fetched the whole piece again, and the request ended only when the slower
+copy had arrived too. Now it begins at the other end, and neither peer is asked for a block the other one
+has sent. Each block is still parsed, compared with its verified header and compared with the compact
+block as before.
+Recorded mainnet blocks, sent by fake peers and a fake server on the same machine. Old and new program in
+turn, 5 runs each, each on a copy of the same data directory: headers and compact blocks there, no block
+full-checked. Eight peers with the median speeds of the eight real ones above (0.76 to 9.23 MB/s), 50 ms
+away; all runs are counted, and none had an error. The new program as measured:
+621444380f84c2dcb2918022cafa9f7d8222a872c7000e29890d234d20e6e339. Other builds of the same source had
+other hashes and the same size of code.
+                                                      seconds, median (all)     MB sent    MB needed
+  15,000 blocks from 3,543,405, many large ones  old  57.4 (41.4 to 60.8)       390        283
+                                                 new  28.3 (21.1 to 32.1)       295
+  10,000 blocks from 3,685,000, mostly small     old  7.4 (7.3 to 8.2)          102        99
+                                                 new  7.0 (6.9 to 7.3)          100
+  the same in requests of 1,000 blocks           old  13.6 (13.0 to 14.9)       134        99
+                                                 new  9.6 (9.5 to 10.1)         112
+  3,000 blocks from 3,553,405, 1 wallet          old  24.6 (19.6 to 25.5)       206        120
+                                                 new  13.3 (8.8 to 17.2)        132
+  2 wallets at once, the same 3,000              old  25.2 (21.9 to 48.7)       205        120
+                                                 new  9.3 (8.1 to 13.3)         132
+  4 wallets at once, the same 3,000              old  24.4 (17.5 to 25.5)       205        120
+                                                 new  9.0 (7.1 to 13.3)         131
+  4 peers, one of them slow (0.15 MB/s)          old  21.9 (21.9 to 22.4)       175        120
+                                                 new  14.7 (14.5 to 14.7)       124
+  4 peers, one breaks off after 100 blocks       old  24.1 (24.0 to 24.3)       158        120
+                                                 new  15.8 (15.8 to 15.8)       124
+The highest memory use in the first line was 505 MB before and 331 MB now (medians). CPU time did not
+change clearly.
+These figures are for blocks that no wallet has asked for yet. They do not change the preparation, a
+restart or a wallet that asks for blocks checked before, and with real peers the gain will differ.
+A first try only stopped the copy that was no longer needed: 353 MB instead of 396 MB, 35.5 s instead of
+40.0 s (medians of 3 runs each, first line). It was replaced.
+The new program on mainnet, one run from NU8 with a new data directory and a new wallet: ready after 45 s,
+wallet synced to 3,729,398 in 44 s (12 s directly), 611 MB from peers, at most three peers at a time in the
+checks. For each full request of 10,000 blocks 32 to 53 more blocks than needed came; in the run above,
+with more peers, it was 192 to 384. At height 3,729,400 the wallet and one synced directly had 44,401 equal
+block rows, 202 equal checkpoints in each pool and the same roots (tools/wallet_gate.py).
+10 trials in which one of the rules was removed or changed: a test failed in each. At first two were
+missed: a full block of the peer that is not compared with its header, and no second peer at all. The
+first gap was there before this change. A test was extended for each.
+Seen on the way: with a limit of 1,024 open files the tests can fail with "Too many open files" on a busy
+machine; that happened once. They were seen to use up to 838, and up to 822 before this change.
 
 UTXO requests for addresses that are not supported [test]
 In commit 0576b86 and before, such a request went to the server, and only the answer was looked at. With
