@@ -135,6 +135,15 @@ pub struct Config {
     /// sends nothing (or a block now and then) would otherwise hold the syncer, and with it the
     /// headers and reorg handling, for as long as it likes.
     pub upstream_stall: Duration,
+    /// An answer of upstream that does not fit our blocks is called retryable only less than
+    /// this many blocks below our newest one. From here on it is called lost data, and upstream
+    /// is not asked which block it has.
+    ///
+    /// This is how zwitness sorts errors, not a proof that upstream is wrong: an honest upstream
+    /// can have another block this deep, for example if its node stays on another branch, or if
+    /// our peers are on the wrong one. The number is a choice. A difference between branches that
+    /// passes by itself is a matter of a few blocks, and trying again helps with that only.
+    pub retryable_depth: u32,
     /// Time between sync rounds.
     pub poll: Duration,
     /// Compare served blocks with full blocks from P2P (level 3 above).
@@ -169,6 +178,7 @@ impl Config {
             target_peers: 8,
             peer_timeout: Duration::from_secs(10),
             upstream_stall: Duration::from_secs(60),
+            retryable_depth: 1_000,
             poll: Duration::from_secs(15),
             full_block_check: true,
             full_check_piece: 64,
