@@ -543,6 +543,28 @@ struct Valve {
     pause: AtomicBool,
     /// rounds held so far
     paused: AtomicUsize,
+    /// the next answer to GetTransaction, in any mode
+    tx: std::sync::Mutex<Option<RawTransaction>>,
+    /// the next answer to GetAddressUtxos, in any mode
+    utxos: std::sync::Mutex<Option<Vec<GetAddressUtxosReply>>>,
+    /// the answer to GetTreeState, in any mode
+    tree: std::sync::Mutex<Option<Result<TreeState, Status>>>,
+    /// tree states asked for so far
+    tree_calls: AtomicUsize,
+    /// the height of the last of them
+    tree_at: AtomicU32,
+    /// holds the answers to GetTransaction and GetAddressUtxos until the test lets them go
+    hold_answers: std::sync::Mutex<Option<Arc<Hold>>>,
+}
+
+impl Valve {
+    async fn wait_if_held(&self) {
+        let hold = self.hold_answers.lock().unwrap().clone();
+        if let Some(h) = hold {
+            h.arrived.add_permits(1);
+            h.go.acquire().await.unwrap().forget();
+        }
+    }
 }
 
 impl Default for Valve {
@@ -557,6 +579,12 @@ impl Default for Valve {
             fed: AtomicUsize::new(0),
             pause: AtomicBool::new(false),
             paused: AtomicUsize::new(0),
+            tx: Default::default(),
+            utxos: Default::default(),
+            tree: Default::default(),
+            tree_calls: AtomicUsize::new(0),
+            tree_at: AtomicU32::new(0),
+            hold_answers: Default::default(),
         }
     }
 }
@@ -772,6 +800,10 @@ impl CompactTxStreamer for FakeUp {
         &self,
         r: Request<TxFilter>,
     ) -> Result<Response<RawTransaction>, Status> {
+        self.valve.wait_if_held().await;
+        if let Some(t) = self.valve.tx.lock().unwrap().take() {
+            return Ok(Response::new(t));
+        }
         let want: [u8; 32] = r.into_inner().hash.try_into().unwrap();
         let (data, h) = self
             .txs
@@ -893,8 +925,13 @@ impl CompactTxStreamer for FakeUp {
         if self.mode == Mode::Down {
             return Err(Status::unavailable("fake is down"));
         }
-        self.wait_if_held().await;
+        self.valve.tree_calls.fetch_add(1, SeqCst);
         let h = r.into_inner().height as u32;
+        self.valve.tree_at.store(h, SeqCst);
+        self.wait_if_held().await;
+        if let Some(t) = self.valve.tree.lock().unwrap().clone() {
+            return t.map(Response::new);
+        }
         if (H0..=UP_TIP).contains(&h) {
             let mut t = tree_state_at(h, self.mode == Mode::ExtraEmptyLeaf);
             if self.mode == Mode::OtherBranch {
@@ -943,6 +980,10 @@ impl CompactTxStreamer for FakeUp {
         r: Request<GetAddressUtxosArg>,
     ) -> Result<Response<GetAddressUtxosReplyList>, Status> {
         self.valve.utxo_calls.fetch_add(1, SeqCst);
+        self.valve.wait_if_held().await;
+        if let Some(address_utxos) = self.valve.utxos.lock().unwrap().take() {
+            return Ok(Response::new(GetAddressUtxosReplyList { address_utxos }));
+        }
         let (h, txid, index, out) = utxo();
         let u = GetAddressUtxosReply {
             address: if self.mode == Mode::UtxoWrongLabel {
@@ -3846,6 +3887,537 @@ async fn a_history_ends_in_success_only_on_the_chain_it_began_on() {
     soon(feed.closed()).await;
 
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// ---------------------------------------------------------------- upstream on another branch
+
+/// The branch the proxy still has while upstream is on the real one: other hashes from the block
+/// of `utxo()` on, that block without the transaction of `utxo()`, block `c.height` with the
+/// other transaction, all of them as after their full-block check. Made up in memory.
+fn branch_before(real: &[StoredBlock], c: &Conflict) -> Vec<StoredBlock> {
+    let (uh, id, ..) = utxo();
+    assert!(uh < c.height);
+    let mut old = other_branch(real, uh, Some(c));
+    let b = &mut old[(uh - H0) as usize];
+    let k = b.txids.iter().position(|t| t[..] == id[..]).unwrap();
+    b.txids[k][0] ^= 1;
+    Arc::make_mut(&mut b.block).vtx[k].txid[0] ^= 1;
+    for b in &mut old {
+        b.full_checked = true;
+    }
+    old
+}
+
+/// The calls whose answers from upstream are compared with the blocks of the proxy.
+async fn calls_about_mined_transactions(
+    w: &mut CompactTxStreamerClient<Channel>,
+    valve: &Valve,
+    c: &Conflict,
+) -> Vec<(&'static str, Result<usize, Status>)> {
+    let mut out = Vec::new();
+    let f = TxFilter {
+        block: None,
+        index: 0,
+        hash: c.real.0.to_vec(),
+    };
+    let r = soon(w.get_transaction(f)).await.map(|t| {
+        let t = t.into_inner();
+        assert_eq!((t.data, t.height), (c.real.1.clone(), c.height as u64));
+        1
+    });
+    out.push(("GetTransaction", r));
+    for (name, txids) in [
+        ("GetTaddressTransactions", false),
+        ("GetTaddressTxids", true),
+    ] {
+        let (feed, mut s) = fed_history(w, valve, c, FULL_TO, txids).await;
+        feed.send(mined(&c.real, c.height)).await.unwrap();
+        drop(feed);
+        let mut n = 0;
+        let r = loop {
+            match soon(s.message()).await {
+                Ok(Some(t)) => {
+                    assert_eq!(t.data, c.real.1);
+                    n += 1;
+                }
+                Ok(None) => break Ok(n),
+                Err(e) => {
+                    assert_eq!(n, 0, "{name} sent a transaction the proxy does not have");
+                    break Err(e);
+                }
+            }
+        };
+        out.push((name, r));
+    }
+    let arg = GetAddressUtxosArg {
+        addresses: vec![utxo_address()],
+        ..Default::default()
+    };
+    let r = soon(w.get_address_utxos(arg)).await;
+    out.push((
+        "GetAddressUtxos",
+        r.map(|l| l.into_inner().address_utxos.len()),
+    ));
+    out
+}
+
+/// An honest upstream is on another branch before the proxy is. What it says is true there, so
+/// it is no lost data: the calls end with a retryable error, and the same ones are answered
+/// once the proxy's own sync has fetched that branch.
+///
+/// The branch the proxy has first is made up in memory; the headers of the peers do not change.
+/// So this is not a reorg among peers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upstream_that_is_ahead_in_a_reorg_did_not_lose_data() {
+    let c = conflict();
+    let valve: Arc<Valve> = Arc::default();
+    let (mut w, _, shared) = start_peers_valve(
+        Mode::Limited,
+        &[PeerKind::Honest],
+        64,
+        None,
+        Box::new(SystemClock::default()),
+        valve.clone(),
+        |_| {},
+    )
+    .await;
+    wait_tip(&mut w, UP_TIP).await;
+    valve.pause.store(true, SeqCst);
+    wait_state(&shared, "held a round", |_| valve.paused.load(SeqCst) == 1).await;
+    let real = shared.v.read().unwrap().blocks.clone();
+    let at = |b: &[StoredBlock], h: u32| b[(h - H0) as usize].block.hash.clone();
+    let old = branch_before(&real, &c);
+    for h in [utxo().0, c.height, UP_TIP] {
+        assert_ne!(at(&old, h), at(&real, h));
+        let mut disp = at(&real, h);
+        disp.reverse();
+        assert_eq!(tree_state_at(h, false).hash, hex::encode(disp), "upstream");
+    }
+    replace_blocks(&shared, utxo().0, &old);
+    let before = calls_about_mined_transactions(&mut w, &valve, &c).await;
+
+    valve.pause.store(false, SeqCst);
+    let hash = at(&real, UP_TIP);
+    wait_state(&shared, "on the branch of upstream", |v| {
+        v.served(UP_TIP).is_some_and(|b| b.block.hash == hash)
+    })
+    .await;
+    let after = calls_about_mined_transactions(&mut w, &valve, &c).await;
+    for ((name, b), (_, a)) in before.iter().zip(&after) {
+        println!("{name}: {b:?}, then {a:?}");
+    }
+    for (name, r) in after {
+        assert_eq!(r.unwrap(), 1, "{name} once both are on one branch");
+    }
+    let codes: Vec<_> = before
+        .into_iter()
+        .map(|(name, r)| (name, r.unwrap_err().code()))
+        .collect();
+    assert!(
+        codes.iter().all(|(_, c)| *c == Code::Unavailable),
+        "{codes:?}"
+    );
+}
+
+/// The service on the real blocks, all of them as after their full-block check, and an upstream
+/// whose answers the test chooses. No syncer runs.
+async fn mined_service(
+    valve: &Arc<Valve>,
+    tweak: impl FnOnce(&mut Config),
+) -> (
+    CompactTxStreamerClient<Channel>,
+    Arc<Shared>,
+    Vec<StoredBlock>,
+    Arc<Hold>,
+) {
+    let (svc, shared, hold) = service_without_syncer_with(Mode::Honest, valve.clone(), tweak).await;
+    let mut real = shared.v.read().unwrap().blocks.clone();
+    for b in &mut real {
+        b.full_checked = true;
+    }
+    replace_blocks(&shared, H0 + 1, &real);
+    (serve_service(svc).await, shared, real, hold)
+}
+
+const EVER: usize = 1 << 20;
+
+fn utxo_reply() -> GetAddressUtxosReply {
+    let (h, txid, index, out) = utxo();
+    GetAddressUtxosReply {
+        address: utxo_address(),
+        txid,
+        index: index as i32,
+        script: out.script_pub_key,
+        value_zat: out.value as i64,
+        height: h as u64,
+        pq: None,
+    }
+}
+
+/// What upstream says in a test: the name of the case, and the answer.
+#[derive(Clone)]
+enum Says {
+    Tx(RawTransaction),
+    History(bool, RawTransaction),
+    /// in a history up to this height
+    HistoryTo(u32, RawTransaction),
+    Utxo(GetAddressUtxosReply),
+}
+
+/// The error of the call that gets this answer, which must send no transaction or output.
+async fn refused(
+    w: &mut CompactTxStreamerClient<Channel>,
+    valve: &Valve,
+    c: &Conflict,
+    says: Says,
+) -> Status {
+    match says {
+        Says::Tx(t) => {
+            let hash = c.other.0.to_vec();
+            *valve.tx.lock().unwrap() = Some(t);
+            let f = TxFilter {
+                block: None,
+                index: 0,
+                hash,
+            };
+            soon(w.get_transaction(f)).await.unwrap_err()
+        }
+        Says::History(..) | Says::HistoryTo(..) => {
+            let (to, txids, t) = match says {
+                Says::History(txids, t) => (FULL_TO, txids, t),
+                Says::HistoryTo(to, t) => (to, false, t),
+                _ => unreachable!(),
+            };
+            let (feed, mut s) = fed_history(w, valve, c, to, txids).await;
+            feed.send(Ok(t)).await.unwrap();
+            soon(s.message()).await.unwrap_err()
+        }
+        Says::Utxo(u) => {
+            *valve.utxos.lock().unwrap() = Some(vec![u]);
+            let arg = GetAddressUtxosArg {
+                addresses: vec![utxo_address()],
+                ..Default::default()
+            };
+            soon(w.get_address_utxos(arg)).await.unwrap_err()
+        }
+    }
+}
+
+/// An answer that does not fit our blocks is lost data when upstream has the same block there,
+/// and retryable when it names another one or none. What is wrong on every branch stays lost
+/// data without a question to upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_an_answer_about_the_same_block_is_lost_data() {
+    let c = conflict();
+    let valve: Arc<Valve> = Arc::default();
+    let (mut w, shared, real, hold) = mined_service(&valve, |_| {}).await;
+    hold.go.add_permits(EVER);
+    // block `spent_at` of ours spends the output of `utxo()`; its hash is that of upstream
+    let spent_at = H0 + 25;
+    let mut ours = real.clone();
+    let (_, txid, index, _) = utxo();
+    Arc::make_mut(&mut ours[(spent_at - H0) as usize].block).vtx[0]
+        .vin
+        .push(zwitness_core::compact::CompactTxIn {
+            prevout_txid: txid,
+            prevout_index: index,
+        });
+    replace_blocks(&shared, H0 + 1, &ours);
+
+    let not_ours = |height: u64| RawTransaction {
+        data: c.other.1.clone(),
+        height,
+    };
+    let there = c.height as u64;
+    let mut elsewhere = utxo_reply();
+    elsewhere.txid[0] ^= 1;
+    // the case, what upstream says, and the height it is asked about then
+    let on_a_branch = [
+        ("transaction", Says::Tx(not_ours(there)), c.height),
+        ("history", Says::History(false, not_ours(there)), c.height),
+        (
+            "old history",
+            Says::History(true, not_ours(there)),
+            c.height,
+        ),
+        (
+            "history, in the mempool",
+            Says::History(false, not_ours(0)),
+            FULL_TO,
+        ),
+        (
+            "history, on a fork",
+            Says::History(false, not_ours(u64::MAX)),
+            FULL_TO,
+        ),
+        (
+            "output",
+            Says::Utxo(elsewhere.clone()),
+            elsewhere.height as u32,
+        ),
+        ("spent output", Says::Utxo(utxo_reply()), spent_at),
+        (
+            "history, ours has it above the range",
+            Says::HistoryTo(c.height - 1, mined(&c.real, c.height - 3).unwrap()),
+            c.height - 3,
+        ),
+    ];
+    let mut broken = c.other.1.clone();
+    broken.truncate(broken.len() / 2);
+    let broken = |height| RawTransaction {
+        data: broken.clone(),
+        height,
+    };
+    let other_value = GetAddressUtxosReply {
+        value_zat: utxo_reply().value_zat + 1,
+        ..utxo_reply()
+    };
+    let coinbase = raw_txs()
+        .into_iter()
+        .find(|(id, (_, h))| {
+            let (ins, outs) = io(&raw_txs(), id);
+            let pays = |s: &Vec<u8>| zwitness_core::taddr::address_of(s) == Some(c.addr.clone());
+            *h == c.height && ins.iter().all(|(t, _)| *t == [0; 32]) && !outs.iter().any(pays)
+        })
+        .unwrap()
+        .1;
+    let never = [
+        (
+            "another transaction",
+            Says::Tx(mined(&c.real, c.height).unwrap()),
+        ),
+        ("broken transaction", Says::Tx(broken(there))),
+        ("broken history", Says::History(false, broken(there))),
+        (
+            "history of someone else",
+            Says::History(
+                false,
+                RawTransaction {
+                    data: coinbase.0,
+                    height: there,
+                },
+            ),
+        ),
+        ("output with another value", Says::Utxo(other_value)),
+    ];
+
+    let named = |h: u32, hash: String| {
+        let mut t = tree_state_at(h, false);
+        t.hash = hash;
+        Some(Ok(t))
+    };
+    let mut wrong = Vec::new();
+    for (name, says, h) in on_a_branch {
+        let other_height = TreeState {
+            height: h as u64 + 1,
+            ..tree_state_at(h, false)
+        };
+        let deadline = Status::deadline_exceeded("");
+        for (tree, answer, want) in [
+            ("same block", None, Code::DataLoss),
+            (
+                "another block",
+                named(h, "ab".repeat(32)),
+                Code::Unavailable,
+            ),
+            (
+                "no such block",
+                Some(Err(Status::not_found(""))),
+                Code::Unavailable,
+            ),
+            ("no answer", Some(Err(deadline)), Code::Unavailable),
+            ("not a hash", named(h, "ab".repeat(31)), Code::DataLoss),
+            ("no hash", named(h, String::new()), Code::DataLoss),
+            ("another height", Some(Ok(other_height)), Code::DataLoss),
+        ] {
+            *valve.tree.lock().unwrap() = answer;
+            let asked = valve.tree_calls.load(SeqCst);
+            let e = refused(&mut w, &valve, &c, says.clone()).await;
+            let asked = valve.tree_calls.load(SeqCst) - asked;
+            let at = valve.tree_at.load(SeqCst);
+            if (e.code(), asked, at) != (want, 1, h) {
+                wrong.push(format!("{name}, {tree}: {asked} questions, at {at}, {e}"));
+            }
+        }
+    }
+    for (name, says) in never {
+        let asked = valve.tree_calls.load(SeqCst);
+        *valve.tree.lock().unwrap() = named(c.height, "ab".repeat(32));
+        let e = refused(&mut w, &valve, &c, says).await;
+        let asked = valve.tree_calls.load(SeqCst) - asked;
+        if (e.code(), asked) != (Code::DataLoss, 0) {
+            wrong.push(format!("{name}: {asked} questions, {e}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A block as deep as nodes go back can no longer be another one for an honest upstream: what
+/// contradicts it is lost data, whatever upstream says about its branch, and it is not asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_contradiction_too_deep_for_a_reorg_is_lost_data() {
+    let c = conflict();
+    let depth = UP_TIP - c.height;
+    for (limit, want) in [
+        (depth, (Code::DataLoss, 0)),
+        (depth + 1, (Code::Unavailable, 1)),
+    ] {
+        let valve: Arc<Valve> = Arc::default();
+        let (mut w, _, _, hold) = mined_service(&valve, |c| c.upstream_reorg = limit).await;
+        hold.go.add_permits(EVER);
+        let mut t = tree_state_at(c.height, false);
+        t.hash = "ab".repeat(32);
+        *valve.tree.lock().unwrap() = Some(Ok(t));
+        let says = Says::Tx(mined(&c.other, c.height).unwrap());
+        let e = refused(&mut w, &valve, &c, says).await;
+        assert_eq!((e.code(), valve.tree_calls.load(SeqCst)), want, "{e}");
+    }
+}
+
+/// The question which block upstream has: it is asked once per request, ends after a while when
+/// upstream is silent, and ends with the request when the wallet goes away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_question_about_the_branch_ends() {
+    let c = conflict();
+    let get = |w: &CompactTxStreamerClient<Channel>, valve: &Valve| {
+        *valve.tx.lock().unwrap() = Some(mined(&c.other, c.height).unwrap());
+        let f = TxFilter {
+            block: None,
+            index: 0,
+            hash: c.other.0.to_vec(),
+        };
+        let mut w = w.clone();
+        tokio::spawn(async move { w.get_transaction(f).await })
+    };
+    let arrived =
+        async |hold: &Hold, n: u32| soon(hold.arrived.acquire_many(n)).await.unwrap().forget();
+
+    // a silent upstream
+    let valve: Arc<Valve> = Arc::default();
+    let (w, _, _, _hold) = mined_service(&valve, |c| {
+        c.upstream_stall = std::time::Duration::from_secs(1)
+    })
+    .await;
+    let e = soon(get(&w, &valve)).await.unwrap().unwrap_err();
+    assert_eq!(e.code(), Code::Unavailable, "{e}");
+
+    // wallets that go away, from a single call and from a history
+    let valve: Arc<Valve> = Arc::default();
+    let (mut w, shared, _, hold) = mined_service(&valve, |_| {}).await;
+    let before = Arc::strong_count(&shared);
+    let call = get(&w, &valve);
+    arrived(&hold, 1).await;
+    call.abort();
+    wait_released(&shared, before).await;
+    let (feed, s) = fed_history(&mut w, &valve, &c, FULL_TO, false).await;
+    feed.send(mined(&c.other, c.height)).await.unwrap();
+    arrived(&hold, 1).await;
+    assert!(Arc::strong_count(&shared) > before, "a history under way");
+    drop(s);
+    wait_released(&shared, before).await;
+
+    // many at once: one question each, and none after the answer
+    let asked = valve.tree_calls.load(SeqCst);
+    let mut calls = Vec::new();
+    for _ in 0..30 {
+        calls.push(get(&w, &valve));
+        // the next answer is set only when this one was taken
+        arrived(&hold, 1).await;
+    }
+    hold.go.add_permits(EVER);
+    for call in calls {
+        let e = soon(call).await.unwrap().unwrap_err();
+        assert_eq!(e.code(), Code::DataLoss, "{e}");
+    }
+    assert_eq!(valve.tree_calls.load(SeqCst) - asked, 30);
+    wait_released(&shared, before).await;
+}
+
+/// Our own blocks change while upstream answers, or while it is asked about its branch. Its
+/// answer was right for the branch we had, and it has the block we have now: no lost data.
+/// New blocks alone change nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn our_own_reorg_during_a_request_is_no_lost_data() {
+    let c = conflict();
+    let valve: Arc<Valve> = Arc::default();
+    let (w, shared, real, hold) = mined_service(&valve, |_| {}).await;
+    let old = branch_before(&real, &c);
+    let first = utxo().0;
+    let mut gone = utxo_reply();
+    gone.txid[0] ^= 1; // what `branch_before` has instead of the real output
+    let call = |says: Says| {
+        let (mut w, valve, c) = (w.clone(), valve.clone(), conflict());
+        tokio::spawn(async move { refused(&mut w, &valve, &c, says).await })
+    };
+    let arrived = async |hold: &Hold| soon(hold.arrived.acquire()).await.unwrap().forget();
+    let answers = Arc::new(Hold {
+        arrived: tokio::sync::Semaphore::new(0),
+        go: tokio::sync::Semaphore::new(0),
+    });
+
+    // while upstream answers: the question is not even asked
+    *valve.hold_answers.lock().unwrap() = Some(answers.clone());
+    for says in [
+        Says::Tx(mined(&c.other, c.height).unwrap()),
+        Says::Utxo(gone.clone()),
+    ] {
+        replace_blocks(&shared, first, &old);
+        let call = call(says);
+        arrived(&answers).await;
+        replace_blocks(&shared, first, &real);
+        answers.go.add_permits(1);
+        let e = soon(call).await.unwrap();
+        assert_eq!(e.code(), Code::Unavailable, "{e}");
+    }
+    assert_eq!(valve.tree_calls.load(SeqCst), 0);
+
+    // only new blocks meanwhile: a true answer is served, a false one is still lost data
+    hold.go.add_permits(1);
+    for (tx, want) in [(&c.real, None), (&c.other, Some(Code::DataLoss))] {
+        shared.v.write().unwrap().truncate(UP_TIP - 5);
+        *valve.tx.lock().unwrap() = Some(mined(tx, c.height).unwrap());
+        let f = TxFilter {
+            block: None,
+            index: 0,
+            hash: tx.0.to_vec(),
+        };
+        let mut w = w.clone();
+        let call = tokio::spawn(async move { w.get_transaction(f).await });
+        arrived(&answers).await;
+        replace_blocks(&shared, UP_TIP - 4, &real);
+        answers.go.add_permits(1);
+        let r = soon(call).await.unwrap();
+        assert_eq!(r.err().map(|e| e.code()), want);
+    }
+    arrived(&hold).await;
+    *valve.hold_answers.lock().unwrap() = None;
+
+    // while upstream is asked about its branch: it names the block we have by then
+    for says in [
+        Says::Tx(mined(&c.real, c.height).unwrap()),
+        Says::History(false, mined(&c.real, c.height).unwrap()),
+        Says::Utxo(utxo_reply()),
+    ] {
+        replace_blocks(&shared, first, &old);
+        let call = match says {
+            Says::Tx(_) => {
+                let f = TxFilter {
+                    block: None,
+                    index: 0,
+                    hash: c.real.0.to_vec(),
+                };
+                let mut w = w.clone();
+                tokio::spawn(async move { w.get_transaction(f).await.unwrap_err() })
+            }
+            says => call(says),
+        };
+        arrived(&hold).await;
+        replace_blocks(&shared, first, &real);
+        hold.go.add_permits(1);
+        let e = soon(call).await.unwrap();
+        assert_eq!(e.code(), Code::Unavailable, "{e}");
+        assert!(e.message().contains("changed meanwhile"), "{e}");
+    }
 }
 
 // ---------------------------------------------------------------- load

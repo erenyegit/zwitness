@@ -135,6 +135,11 @@ pub struct Config {
     /// sends nothing (or a block now and then) would otherwise hold the syncer, and with it the
     /// headers and reorg handling, for as long as it likes.
     pub upstream_stall: Duration,
+    /// How many blocks below our newest one an honest upstream can still be on another branch.
+    /// Zebra and Zakura do not go back further than 1,000 blocks (`MAX_BLOCK_REORG_HEIGHT`, a
+    /// policy of these nodes, not a consensus rule). Below that, an answer that does not fit our
+    /// blocks is refused as wrong whatever upstream says about its branch.
+    pub upstream_reorg: u32,
     /// Time between sync rounds.
     pub poll: Duration,
     /// Compare served blocks with full blocks from P2P (level 3 above).
@@ -169,6 +174,7 @@ impl Config {
             target_peers: 8,
             peer_timeout: Duration::from_secs(10),
             upstream_stall: Duration::from_secs(60),
+            upstream_reorg: 1_000,
             poll: Duration::from_secs(15),
             full_block_check: true,
             full_check_piece: 64,

@@ -43,6 +43,8 @@ enum TxAt {
     Height(u64),
     /// Full-check this block, then ask again.
     CheckBlock(u32),
+    /// Upstream says it is mined at this height, and it is not in our block there.
+    NotIn(u32),
 }
 
 /// The gRPC status for a failed full-block check.
@@ -366,16 +368,80 @@ impl ProxyService {
         raw: &RawTransaction,
         want: Option<[u8; 32]>,
         on: Option<&RangeEnd>,
+        since: Option<&RangeEnd>,
     ) -> Result<u64, Status> {
-        match self.check_tx(raw, want, on, false)? {
+        let mut at = self.check_tx(raw, want, on, false)?;
+        if let TxAt::CheckBlock(c) = at {
+            self.full_check(client, vec![c]).await?;
+            at = self.check_tx(raw, want, on, true)?;
+        }
+        match at {
             TxAt::Height(h) => Ok(h),
-            TxAt::CheckBlock(c) => {
-                self.full_check(client, vec![c]).await?;
-                match self.check_tx(raw, want, on, true)? {
-                    TxAt::Height(h) => Ok(h),
-                    TxAt::CheckBlock(_) => unreachable!("not asked for after the check"),
-                }
+            TxAt::CheckBlock(_) => unreachable!("not asked for after the check"),
+            TxAt::NotIn(c) => {
+                let e = Status::data_loss(format!(
+                    "upstream says this transaction is mined at {c}, but it is not in the verified chain"
+                ));
+                Err(self.contradiction(c, since, e).await)
             }
+        }
+    }
+
+    /// The error for an answer of upstream that does not fit our block at `at`: `lost` if it is
+    /// about that very block, a retryable one if upstream may be on another branch. `since` is
+    /// a block we served before upstream was asked.
+    ///
+    /// Upstream and our peers do not switch branches at the same moment, so what an honest
+    /// upstream says can be true on its branch and not on ours. Upstream is therefore asked once
+    /// which block it has at that height. That says nothing about which branch is right, and
+    /// no data is served because of it: an upstream that lies here only turns one error into
+    /// the other, as it could by not answering at all. The question is `GetTreeState`, because
+    /// lightwalletd passes it on to its node, like the calls it is about; `GetBlock` comes from
+    /// a cache that follows the node with a delay.
+    async fn contradiction(&self, at: u32, since: Option<&RangeEnd>, lost: Status) -> Status {
+        // our block at `at`, if we are still on the chain that upstream's answer came to
+        let ours = || {
+            let v = self.shared.v.read().unwrap();
+            since.ok_or_else(RangeEnd::changed)?.still_there(&v)?;
+            let b = v.served(at).ok_or_else(RangeEnd::changed)?;
+            Ok::<_, Status>((b.block.hash.clone(), v.checked_tip.unwrap_or(at)))
+        };
+        match ours() {
+            Err(changed) => return changed,
+            Ok((_, tip)) if tip.saturating_sub(at) >= self.shared.cfg.upstream_reorg => {
+                return lost;
+            }
+            Ok(_) => {}
+        }
+        let id = BlockId {
+            height: at as u64,
+            hash: vec![],
+        };
+        let theirs = tokio::time::timeout(self.shared.cfg.upstream_stall, async {
+            up!(self.get_tree_state(id))
+        })
+        .await
+        .unwrap_or_else(|_| Err(Status::deadline_exceeded("")));
+        let mut ours = match ours() {
+            Err(changed) => return changed,
+            Ok((hash, _)) => hash,
+        };
+        ours.reverse(); // display order, as in a tree state
+        match theirs.map(Response::into_inner) {
+            // no answer to the question
+            Ok(t) if t.height != at as u64 || hex::decode(&t.hash).map_or(0, |h| h.len()) != 32 => {
+                lost
+            }
+            Ok(t) if t.hash == hex::encode(&ours) => lost,
+            Ok(t) => Status::unavailable(format!(
+                "upstream's block {at} is {}, the verified one is {}; try again",
+                t.hash,
+                hex::encode(ours)
+            )),
+            Err(e) => Status::unavailable(format!(
+                "upstream's answer does not fit the verified block {at}, and it does not say which block it has there ({:?}); try again",
+                e.code()
+            )),
         }
     }
 
@@ -429,9 +495,7 @@ impl ProxyService {
                 } else if !block_checked {
                     Ok(TxAt::CheckBlock(claimed as u32))
                 } else {
-                    Err(Status::data_loss(format!(
-                        "upstream says this transaction is mined at {claimed}, but it is not in the verified chain"
-                    )))
+                    Ok(TxAt::NotIn(claimed as u32))
                 }
             }
         }
@@ -443,7 +507,11 @@ impl ProxyService {
         arg: GetAddressUtxosArg,
     ) -> Result<Vec<GetAddressUtxosReply>, Status> {
         utxo_addresses_supported(&arg.addresses)?;
-        let tip = self.newest()?;
+        let (tip, since) = {
+            let v = self.shared.v.read().unwrap();
+            let tip = newest_of(&v)?;
+            (tip, RangeEnd::of(&v, tip)?)
+        };
         let start = self.start();
         let (addresses, min_height, max_entries) =
             (arg.addresses.clone(), arg.start_height, arg.max_entries);
@@ -521,22 +589,36 @@ impl ProxyService {
         // the UTXO blocks and the spending blocks in one check, fetched in parallel
         heights.extend(spends);
         self.full_check(client, heights).await?;
+        match self.compare_utxos(&list, tip) {
+            Ok(()) => Ok(list),
+            Err((None, e)) => Err(e),
+            Err((Some(at), e)) => Err(self.contradiction(at, Some(&since), e).await),
+        }
+    }
+
+    /// Compares UTXOs with our blocks up to `tip`. An error comes with a height if it holds only
+    /// for our block there: another branch can have the output, or not have the spend.
+    fn compare_utxos(
+        &self,
+        list: &[GetAddressUtxosReply],
+        tip: u32,
+    ) -> Result<(), (Option<u32>, Status)> {
         let full = self.shared.cfg.full_block_check;
-        let changed =
-            || Status::unavailable("verified blocks changed meanwhile (reorg); try again");
+        let changed = || (None, RangeEnd::changed());
         let v = self.shared.v.read().unwrap();
-        for u in &list {
+        for u in list {
             let h = u.height as u32;
             let txid: [u8; 32] = u
                 .txid
                 .as_slice()
                 .try_into()
-                .map_err(|_| Status::data_loss("upstream UTXO txid length"))?;
+                .map_err(|_| (None, Status::data_loss("upstream UTXO txid length")))?;
             if v.txid_index.get(&txid) != Some(&h) {
-                return Err(Status::data_loss(format!(
+                let e = format!(
                     "upstream UTXO {} is not in the verified block {h}",
                     hex::encode(txid)
-                )));
+                );
+                return Err((Some(h), Status::data_loss(e)));
             }
             let b = v.served(h).ok_or_else(changed)?;
             if full && !b.full_checked {
@@ -554,11 +636,12 @@ impl ProxyService {
             let ok =
                 out.is_some_and(|o| o.value as i64 == u.value_zat && o.script_pub_key == u.script);
             if !ok {
-                return Err(Status::data_loss(format!(
+                let e = format!(
                     "upstream UTXO {}:{} does not match the verified output",
                     hex::encode(txid),
                     u.index
-                )));
+                );
+                return Err((None, Status::data_loss(e)));
             }
             // a spend above the verified tip counts as not mined yet
             if let Some(&sh) = v
@@ -570,14 +653,15 @@ impl ProxyService {
                 if full && !b.full_checked {
                     return Err(changed());
                 }
-                return Err(Status::data_loss(format!(
+                let e = format!(
                     "upstream UTXO {}:{} is spent in the verified chain",
                     hex::encode(txid),
                     u.index
-                )));
+                );
+                return Err((Some(sh), Status::data_loss(e)));
             }
         }
-        Ok(list)
+        Ok(())
     }
 }
 
@@ -606,7 +690,8 @@ fn utxo_addresses_supported(addresses: &[String]) -> Result<(), Status> {
     }
 }
 
-/// The last block of an address history's range when the request began. Its hash commits to
+/// The last block of an address history's range when the request began (for the other calls
+/// that are compared with our blocks: the newest block then). Its hash commits to
 /// every block before it, so transactions looked up while it is served are all on one chain.
 /// Blocks after it do not matter. (An output that a transaction spends is fixed by the id it
 /// names, on any chain.)
@@ -847,6 +932,10 @@ impl CompactTxStreamer for ProxyService {
         let want: [u8; 32] = f.hash.as_slice().try_into().map_err(|_| {
             Status::invalid_argument("GetTransaction: only a 32-byte txid is supported")
         })?;
+        let since = {
+            let v = self.shared.v.read().unwrap();
+            v.checked_tip.and_then(|t| RangeEnd::of(&v, t).ok())
+        };
         let raw = match up!(self.get_transaction(TxFilter {
             block: None,
             index: 0,
@@ -859,7 +948,9 @@ impl CompactTxStreamer for ProxyService {
             }
             r => r?.into_inner(),
         };
-        let height = self.checked_tx(client, &raw, Some(want), None).await?;
+        let height = self
+            .checked_tx(client, &raw, Some(want), None, since.as_ref())
+            .await?;
         Ok(Response::new(RawTransaction {
             data: raw.data,
             height,
@@ -1216,15 +1307,22 @@ impl ProxyService {
                         Err(e) => Err(e),
                     },
                     Err(e) => Err(e),
-                    Ok(Some(raw)) => match me.checked_tx(client, &raw, None, Some(&end)).await {
+                    Ok(Some(raw)) => match me
+                        .checked_tx(client, &raw, None, Some(&end), Some(&end))
+                        .await
+                    {
                         Err(e) => Err(e),
                         Ok(h) if h == 0 || h == u64::MAX || h < lo as u64 || h > hi as u64 => {
-                            Err(Status::data_loss(format!(
+                            let e = Status::data_loss(format!(
                                 "upstream returned a transaction that is not mined in the verified range {lo}..={hi}"
-                            )))
+                            ));
+                            // where upstream says it is mined, if that is in the range at all
+                            let said = u32::try_from(raw.height).ok();
+                            let at = said.filter(|h| (lo..=hi).contains(h)).unwrap_or(hi);
+                            Err(me.contradiction(at, Some(&end), e).await)
                         }
                         Ok(h) => me
-                            .involves(client, &raw.data, h as u32, &script, &addr)
+                            .involves(client, &raw.data, h as u32, &script, &addr, &end)
                             .await
                             .map(|()| RawTransaction {
                                 data: raw.data,
@@ -1260,6 +1358,7 @@ impl ProxyService {
         h: u32,
         script: &[u8],
         addr: &str,
+        end: &RangeEnd,
     ) -> Result<(), Status> {
         let (mut prevouts, outs) = transparent_io(raw, h)
             .map_err(|e| Status::data_loss(format!("upstream transaction: {e}")))?;
@@ -1270,6 +1369,8 @@ impl ProxyService {
         prevouts.retain(|(t, i)| !(*t == [0u8; 32] && *i == u32::MAX));
         let at: Vec<Option<u32>> = {
             let v = self.shared.v.read().unwrap();
+            // an output that went away with its block is not one from before the range
+            end.still_there(&v)?;
             prevouts
                 .iter()
                 .map(|(t, _)| v.txid_index.get(t).copied())
@@ -1315,5 +1416,40 @@ impl ProxyService {
                 "upstream returned a transaction in block {h} that neither pays nor spends {addr}"
             )))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zwitness_core::fullblock::parse_full_block;
+
+    /// The blocks go away between the check of a transaction and the look at what it spends: its
+    /// outputs are missing then because of that, not because they are older than the range.
+    #[tokio::test]
+    async fn outputs_that_went_away_are_not_taken_for_old_ones() {
+        let h = 3_685_010;
+        let raw = include_bytes!("../../zwitness-core/tests/fixtures/full_3685010.bin");
+        let raws = parse_full_block(raw, h).unwrap().txs.into_iter().map(|t| {
+            let mut b = Vec::new();
+            t.write(&mut b).unwrap();
+            b
+        });
+        let spends = |b: &Vec<u8>| {
+            let (ins, _) = transparent_io(b, h).unwrap();
+            ins.iter().any(|(t, _)| *t != [0; 32])
+        };
+        let raw = raws.into_iter().find(spends).unwrap();
+
+        let mut cfg = crate::Config::mainnet("http://127.0.0.1:1", crate::Start::Nu8);
+        cfg.peers = crate::PeerSource::Fixed(vec![]);
+        let up = Channel::from_static("http://127.0.0.1:1").connect_lazy();
+        let me = ProxyService::new(Shared::new(cfg), CompactTxStreamerClient::new(up));
+        let end = RangeEnd {
+            height: h,
+            hash: vec![7; 32],
+        };
+        let e = me.involves(None, &raw, h, b"none", "t1", &end).await;
+        assert_eq!(e.unwrap_err().code(), tonic::Code::Unavailable);
     }
 }
