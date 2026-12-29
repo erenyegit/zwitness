@@ -45,8 +45,10 @@ Partly checked:
                         its id does not cover signatures, proofs and scripts, so these are the
                         server's word.
   GetTaddressTxids, GetTaddressTransactions
-                        each returned transaction is real and concerns the address. Missing ones
-                        cannot be detected.
+                        each returned transaction is real and concerns the address. When the call
+                        ends with OK, all of them are on one chain, the one served at the last check,
+                        after the end of the server's answer (LIMITS.txt, ERRORS DURING A REORG).
+                        Missing ones cannot be detected.
   GetAddressUtxos (+Stream)
                         each output is real and pays the address. It is not proven to be unspent,
                         and missing ones cannot be detected.
