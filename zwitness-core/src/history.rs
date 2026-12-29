@@ -457,6 +457,41 @@ fn append_run<H: Hashable + Clone>(
     Ok((after, frontiers, completed))
 }
 
+/// For tests: an epoch that begins at a later height than its activation block. The blocks
+/// before that height are given as the nodes of the history tree that cover them, so the end of
+/// an epoch can be tested with a few real blocks before it. Nothing is relaxed after that: with
+/// wrong nodes no later header passes [`EpochHistory::check_next_header`].
+#[cfg(feature = "test-util")]
+pub mod inside_epoch {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use zcash_history::{Entry, EntryLink, Tree, V3, Version};
+
+    use crate::params::branch_id_at;
+
+    static EARLIER: Mutex<BTreeMap<u32, Vec<u8>>> = Mutex::new(BTreeMap::new());
+
+    /// Lets [`super::EpochHistory::new_epoch`] begin at `height`. `peaks`: the serialized nodes
+    /// (ZIP 221, V3) of the complete subtrees of the epoch's blocks before it, in order.
+    pub fn allow(height: u32, peaks: &[u8]) {
+        EARLIER.lock().unwrap().insert(height, peaks.to_vec());
+    }
+
+    pub(super) fn tree_before(height: u32) -> Option<Tree<V3>> {
+        let bytes = EARLIER.lock().unwrap().get(&height)?.clone();
+        let (mut rest, mut len, mut peaks) = (&bytes[..], 0, Vec::new());
+        while !rest.is_empty() {
+            let node = V3::read(u32::from(branch_id_at(height - 1)), &mut rest).unwrap();
+            // a subtree with n leaves takes 2n - 1 places; its children are never looked at
+            len += 2 * (V3::end_height(&node) - V3::start_height(&node) + 1) as u32 - 1;
+            let child = EntryLink::Stored(0);
+            peaks.push((len - 1, Entry::new(node, child, child)));
+        }
+        Some(Tree::new(len, peaks, vec![]))
+    }
+}
+
 impl EpochHistory {
     /// Starts the NU8 epoch from the (untrusted) tree states at NU8 activation - 1, as hex strings
     /// in lightwalletd `TreeState` format (fields saplingTree, orchardTree, ironwoodTree).
@@ -481,7 +516,12 @@ impl EpochHistory {
             nu_activation(NetworkUpgrade::Nu7),
             nu_activation(NetworkUpgrade::Nu8),
         ];
-        if !supported.contains(&activation) {
+        // only tests can begin inside an epoch
+        #[cfg(feature = "test-util")]
+        let earlier = inside_epoch::tree_before(activation);
+        #[cfg(not(feature = "test-util"))]
+        let earlier: Option<Tree<V3>> = None;
+        if earlier.is_none() && !supported.contains(&activation) {
             return Err(Error::Unsupported(format!(
                 "history epochs start at NU7 or NU8 activation, not {activation}"
             )));
@@ -502,7 +542,7 @@ impl EpochHistory {
             sapling,
             orchard,
             ironwood,
-            tree: None,
+            tree: earlier,
             last: None,
             roots_now: None,
             completed: Default::default(),

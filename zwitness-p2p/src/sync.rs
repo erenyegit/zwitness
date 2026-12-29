@@ -83,6 +83,7 @@ pub fn bootstrap(peer: &mut Peer, cp: &Checkpoint) -> Result<HeaderChain> {
     }
     let mut chain = HeaderChain::from_checkpoint(cp.height, cp.hash, hs[..CONTEXT_LEN].to_vec())?;
     chain.extend(hs[CONTEXT_LEN..].to_vec(), verify_threads())?;
+    peer.more = hs.len() >= MAX_HEADERS_PER_MESSAGE;
     Ok(chain)
 }
 
@@ -208,6 +209,7 @@ pub fn sync_from_peer_for(
             Some(x) => x,
             None => {
                 let PastShared { shared, new, full } = headers_after_shared(peer, chain)?;
+                peer.more = false; // until these are taken
                 if new.is_empty() {
                     return Ok(report);
                 }
@@ -216,6 +218,7 @@ pub fn sync_from_peer_for(
                     let r = chain.extend(new, verify_threads());
                     report.added += (chain.tip_height() - before) as usize;
                     r?;
+                    peer.more = full;
                     if !full {
                         return Ok(report);
                     }
@@ -237,6 +240,7 @@ pub fn sync_from_peer_for(
                 report.reorg = Some((fork, chain.tip_height()));
                 *chain = alt;
                 r?;
+                peer.more = full;
                 if full && t0.elapsed() < turn {
                     break; // what follows extends our tip
                 }

@@ -52,9 +52,11 @@ SCOPE.txt also describes each check and lists which wallet requests are supporte
   a full node.
 - Developers who work on wallets or lightwalletd, or study how the two interact.
 
-The only wallet tested so far is `zcash-devtool`, a command-line wallet. Another wallet
-must at least let you choose the server address, but that alone does not make it
-compatible: zwitness does not support every lightwalletd call.
+Two wallets have been tried so far: `zcash-devtool`, a command-line wallet, and once the
+Linux app of Zkool v6.42.0, with an empty wallet. Zkool synced and recovered when zwitness
+was stopped, but its post-quantum addresses do not work through zwitness:
+[PILOT.txt](PILOT.txt). Another wallet must at least let you choose the server address, but
+that alone does not make it compatible: zwitness does not support every lightwalletd call.
 
 ## Quick start
 
@@ -74,8 +76,8 @@ cargo +1.97.1 build --release --locked -p zwitness-proxy
 ```
 
 By default zwitness uses the server `https://zec.rocks:443` and listens on
-`127.0.0.1:9067`. The first start took about three minutes in one test. Until the first
-blocks are verified, wallet requests return `UNAVAILABLE`.
+`127.0.0.1:9067`. The first start took about three minutes in one test. After each start,
+requests that need the newest block return `UNAVAILABLE` until zwitness has caught up.
 
 Then, in another terminal, sync an existing `zcash-devtool` wallet through it:
 
@@ -83,7 +85,8 @@ Then, in another terminal, sync an existing `zcash-devtool` wallet through it:
 zcash-devtool wallet -w WALLET_DIR sync -s 127.0.0.1:9067
 ```
 
-The wallet's birthday, the height it starts scanning from, must be 3,543,405 or later.
+The wallet's birthday, the height it starts scanning from, must be 3,543,405 or later;
+some wallets round it down, see [SCOPE.txt](SCOPE.txt).
 [USAGE.txt](USAGE.txt) covers the options, stopping, stored data and tests.
 
 ## Scope and limits
@@ -91,16 +94,20 @@ The wallet's birthday, the height it starts scanning from, must be 3,543,405 or 
 - **Not a full node.** zwitness does not independently validate all consensus rules,
   including transaction authorization, value balance and double-spend rules.
 - **Mainnet only,** from NU7 activation (height 3,543,405) or NU8 activation (3,685,000).
-- **Missing or old data.** The proxy has no dedicated health or data-age warning. A server
-  can omit transactions from address queries or stop supplying new blocks. A wallet can
+- **Missing or old data.** An optional [health report](USAGE.txt) shows how old the data is,
+  but wallets do not see it, and it cannot prove that the tip is the network's. A server can
+  omit transactions from address queries or stop supplying new blocks. A wallet can
   then miss a payment or display a stale or incorrect balance. An output reported as
   unspent may already be spent.
 - **Peers.** It needs at least one connected peer that follows the real network.
 - **Privacy.** It does not add any. The server still sees transaction lookups, transparent
   addresses and the transactions you send.
-- **Local use.** It has no request limits and is not ready to run as a public server.
-- **Not yet tested:** receiving and spending. Only syncing with an empty, view-only
-  account has been tested.
+- **Local use.** It limits the expensive full-block checks, per connection and in total. It
+  does not limit users, connections, memory or the amount of data, and is not ready to run
+  as a public server.
+- **Not yet tested:** receiving, spending, balances and note trees with shielded notes. All
+  wallets tried so far were empty: a view-only account in `zcash-devtool`, and in the Zkool
+  app one account restored from words, in a single trial ([PILOT.txt](PILOT.txt)).
 
 See [SCOPE.txt](SCOPE.txt) and [LIMITS.txt](LIMITS.txt) for the full picture.
 
@@ -146,6 +153,8 @@ An arrow means "depends on". `tools/` holds scripts that compare two test wallet
 | [SCOPE.txt](SCOPE.txt) | what is checked, what is trusted, which calls work |
 | [LIMITS.txt](LIMITS.txt) | known limits and what has not been tested |
 | [EVIDENCE.txt](EVIDENCE.txt) | test results and measurements |
+| [ROADMAP.txt](ROADMAP.txt) | what is planned, and what is not |
+| [PILOT.txt](PILOT.txt) | first trial with a wallet app, and the steps still open |
 | [PRIOR-WORK.txt](PRIOR-WORK.txt) | related projects and how this one differs |
 | [THIRD-PARTY.txt](THIRD-PARTY.txt) | third-party material and test data |
 | [MANIFEST.sha256](MANIFEST.sha256) | SHA-256 of every other file |

@@ -24,11 +24,18 @@ text search found no copied files or notices from the projects in PRIOR-WORK.txt
 not prove where code comes from, and no similarity analysis was made.
 
 TEST DATA (zwitness-core/tests/fixtures)
-Public Zcash mainnet data recorded on 2026-12-26. No wallet data.
+Public Zcash mainnet data recorded on 2026-12-26, the files with 3684988 and 3684989 on 2026-12-29. No
+wallet data.
   headers.bin, headers_long.bin     raw block headers from P2P peers, from height 3,685,000
   full_HEIGHT.bin                   full blocks from P2P peers
   compact.bin                       compact blocks from zec.rocks
   treestate_3684999.json            tree state before NU8, from zec.rocks
+  headers_3684989.bin,              the last 11 blocks of the NU7 epoch: headers and compact blocks from
+    compact_3684989.bin             a proxy's checked data
+  treestate_3684988.json            tree state before them, from zec.rocks
+  history_3684988.bin               the five nodes of the ZIP 221 history tree that cover the 141,584
+                                    blocks of the epoch before them, computed with zcash_history from
+                                    the same data. Block 3,685,000 commits to them
   subtrees_POOL.bin                 subtree roots from zec.rocks
   witness/HEIGHT.block, .compact    four blocks with other transaction types
 

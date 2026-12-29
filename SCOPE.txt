@@ -4,8 +4,9 @@ NETWORK AND HEIGHTS
 Zcash mainnet only. Two starting points, chosen with --from:
   nu7  from NU7 activation, height 3,543,405 (default)
   nu8  from NU8 activation, height 3,685,000
-Wallets with an earlier birthday are not supported. A later network upgrade needs a new version of
-this program.
+Wallets with an earlier birthday are not supported. Some wallets round the birthday down: Zkool does,
+to a multiple of 1,000, so there the first birthday that works with nu7 is 3,544,000. A later network
+upgrade needs a new version of this program.
 
 WHAT IS CHECKED BEFORE A BLOCK IS SERVED
 1. Headers: Equihash solution, difficulty, time rules and links, from a checkpoint in the source.
@@ -54,14 +55,18 @@ Partly checked:
 Passed on unchecked:
   SendTransaction       the server can refuse or drop a transaction.
 Not supported (UNIMPLEMENTED):
-  GetTaddressBalance (+Stream), GetMempoolTx, GetMempoolStream, GetStandardFee, Ping, and
-  post-quantum transparent data
+  GetTaddressBalance (+Stream), GetMempoolTx, GetMempoolStream, GetStandardFee, Ping, and compact
+  blocks with post-quantum transparent data
+Post-quantum addresses (tu1...) are not supported either, but not every call says so with that code:
+LIMITS.txt, POST-QUANTUM ADDRESSES.
 
 WHAT IT DOES NOT PROVIDE
 - Completeness. The server can leave out transactions of an address or stop sending new blocks. A
   wallet can then miss a payment or show an old or wrong balance.
-- Freshness. If the server or the peers stop, the proxy keeps serving the old tip. GetLightdInfo
-  shows the newest header height as estimatedHeight, but there is no warning about data age.
+- Freshness. If the server or the peers stop, the proxy keeps serving the old tip, once it has caught
+  up after a start (LIMITS.txt, START). GetLightdInfo
+  shows the newest header height as estimatedHeight. The optional health report (USAGE.txt) shows
+  ages and signs of trouble to whoever reads it, but wallets get no warning.
 - Privacy. The server still sees transaction ids, transparent addresses and sent transactions, now
   from the proxy's address. Peers see that address and which full blocks it fetches. Without
   --peers, the DNS seeders are looked up too.
@@ -75,5 +80,7 @@ with an unchanged lightwalletd.
 
 WALLETS TRIED
 zcash-devtool, commit 952200c3 (built on zcash_client_backend), with a view-only account that never
-held funds: creating the account, a first sync and later syncs. Receiving, spending and balances
-were not tried. No mobile or desktop wallet app was tried.
+held funds: creating the account, a first sync and later syncs.
+Zkool v6.42.0, the desktop app on Linux, with an empty account restored from words: one trial
+(PILOT.txt). Before that only its sync engine, in a small program without the app (EVIDENCE.txt).
+Receiving, spending and balances were not tried with either, and no phone app was tried.

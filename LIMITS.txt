@@ -1,9 +1,66 @@
 KNOWN LIMITS
 
 RESOURCES
-- No limit on concurrent requests, threads or memory. In the measured first sync one wallet took the
-  proxy to 1.9 GB of memory.
-- No health signal and no data-age signal.
+- Full-block checks, the expensive part of a request, are limited. 32 requests can have one under way,
+  16 of them from one connection. Up to 256 more wait for a place, for up to 8 s, and then get the
+  retryable UNAVAILABLE. The 8 s are only the wait for a place. They do not limit how long the whole
+  request takes: once it has a place, its check has no total time limit. An address query can wait for a
+  place more than once. Pieces of 64 blocks are fetched and compared by at most 8 threads at a time,
+  fewer when fewer peers are connected. These numbers are first values, not tuned ones, and there is
+  no option for them yet.
+- There is no limit on memory. The limits above are on work, not on bytes, and the blocks in a piece
+  can be large. The highest values seen in two first syncs with one wallet were 1.87 and 2.06 GB.
+  They are observations, not bounds: other runs can need more.
+- Not limited: requests that need no check, connections, the amount of data served, and how long a
+  request that has a place waits for its turns.
+- The limit per connection is not a limit per user, wallet or IP address. A wallet that opens several
+  connections counts once for each, so two greedy connections can take every place.
+- A check ends when its wallet leaves, but only after the request to a peer that is under way.
+
+HEALTH REPORT (--health)
+- "working" means that no known sign of trouble is present. It does not mean that the header tip is
+  the network's: peers that all hold back blocks, or follow the same dishonest branch, look healthy
+  until ten minutes pass without a new header.
+- It only reports. Once the proxy has caught up after its start, old blocks are served whatever the
+  state is, and wallets do not see it.
+- The HTTP status is 200 in every state, also in "error". A monitor that looks at the status alone
+  sees only that the program answers; it has to read "state" in the JSON.
+- The age of the newest header depends on the computer's clock. The other ages do not, but they can
+  stand still while the computer sleeps.
+- A wallet request that fails is not an error in the report; it shows sync rounds only. A disk that
+  cannot be written to is only in the log.
+
+START
+- Until the proxy has caught up once, it does not say what the newest block is. Calls whose answer
+  depends on that return the retryable UNAVAILABLE: GetLatestBlock, GetLightdInfo,
+  GetLatestTreeState, GetSubtreeRoots, the UTXO calls, address queries without an end, a tree state
+  for an unknown block hash, and GetTransaction for a transaction that would otherwise look not mined
+  or unknown. That includes one that really waits in the mempool. Blocks already checked can be asked
+  for by height.
+- Caught up means: in one round a peer answered for headers until it had no more, no peer broke off
+  with more to come, and everything stored on disk and offered by the server up to those headers is
+  checked. It does not mean that this is the network's newest block. A server that names an old tip,
+  or peers that hold back headers, can still make an old height look like the newest one. A server
+  that names a higher block than the newest header does not hold it up, and neither does another branch
+  that a peer has not finished sending. GetLightdInfo shows the newest checked header as the estimated
+  height.
+- Afterwards, "not mined" and "not found" from GetTransaction are what the server says, unless the
+  transaction is in a checked block and the server sends it. They are not checked.
+- What was offered is asked for at the beginning of a round, so the first height given out is older by
+  the time that round took. It was 3 blocks behind a public server in two starts with stored data.
+- If the server cannot be reached at a start, or keeps sending data that fails a check, the calls above
+  stay unavailable until that changes, unless the stored blocks already reach the newest header. An
+  earlier version gave out the last checked height in that case.
+- After it has caught up, the proxy goes on naming its newest checked block when it falls behind. If
+  an old block then fails its full-block check, that block and all later ones are dropped and fetched
+  again. The height given out goes back to the block before it, and stays there for as long as the
+  server is down or sends bad data. On the way up it can stop at a height in between, such as
+  3,684,999, the end of the NU7 epoch. The protection at the start does not apply then.
+
+PEERS
+- New peers are looked for once in each sync round, and the first header sync is one round. If it
+  starts with few or slow peers it stays with them: in one run two slow peers took 434 s where an
+  earlier run with more peers took 159 s.
 
 TIME
 - A peer is asked for no more headers after 5 seconds of its turn. This is a budget looked at between
@@ -18,6 +75,17 @@ FORKS
   log. The same peer can offer it again.
 - A partly downloaded branch is kept for the next round, but is lost when that peer disconnects.
 - Peers that keep offering weaker branches are not penalised.
+
+POST-QUANTUM ADDRESSES (tu1..., ZIP 273 and ZIP 333)
+- They are not supported, and GetLightdInfo says so (pqTransparentSupport and pqCompactSupport are
+  false). In compact blocks their inputs and outputs are removed.
+- A question for the history of such an address is refused with INVALID_ARGUMENT. The light client
+  protocol asks for UNIMPLEMENTED here. Zkool v6.42.0, by its source, takes only INVALID_ARGUMENT for
+  "not supported" and leaves the address out; another code ends its sync with an error.
+- GetAddressUtxos refuses with UNIMPLEMENTED only if the server names such an output. If it names none,
+  its empty list is passed on without a check. That does not mean that the address is supported, or that
+  it has no unspent outputs.
+- What a wallet shows: PILOT.txt. A payment to such an address was not tried.
 
 ERRORS DURING A REORG
 - Block, tree state and subtree requests return the retryable UNAVAILABLE. Transaction and address
@@ -34,8 +102,9 @@ Not tested: power loss, writes reordered by the disk, and errors of open, read o
 tests inject sync errors but do not call the real sync.
 
 NOT MEASURED OR TRIED
-- Cold disk cache, small machines, many clients.
-- Mobile and desktop wallet apps, and how they react to the unsupported calls and error codes.
+- Cold disk cache, small machines, and many real wallets at once.
+- Wallet apps, apart from one: Zkool v6.42.0 on Linux, in one trial with an empty wallet (PILOT.txt).
+  Phones, other apps, and how they react to most of the error codes.
 - Receiving, spending and balances with a funded wallet.
 - Systems other than Linux x86_64.
 - Review by anyone outside the project. It was developed with AI assistance, and all tests and code

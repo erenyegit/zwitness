@@ -1,13 +1,176 @@
 EVIDENCE
 No outside audit has been done. The author ran everything here, with AI assistance.
 
-There are two versions in this file. The project was called vlc-proxy until 2026-12-28 and was then
-renamed to zwitness. The tests and checks were run again after the rename. The wallet comparison, the
-kill test and the measurements were not: they belong to the earlier version.
+There are three versions in this file, the newest first. The parts about the older two are as they
+were written for those versions; only their headings were changed later.
 
-PART 1: THIS VERSION (zwitness), 2026-12-28
+PART 0: THIS VERSION (health report, limits on checks), 2026-12-29
 
 Source, as git object ids (compare with: git ls-tree HEAD)
+  zwitness-core    26934081e32a2b5d0985f5eb0d275a3a745d8704
+  zwitness-p2p     0e42f848c01468eb89e346e70b13e86411cca919
+  zwitness-proxy   ca9ee249c9d03344c7b899e90ee97ab71ebb30f0
+  tools            48b4174207b03ac52da54571379d2a23de6143a0
+  Cargo.lock       a479c4ecf2f14791c41e531c2294b64105d88c4b
+  .github          35d6b92d61fcb8c9d3fa0dc164d6973aeeaad6fd
+Program built from it with 1.97.1, SHA-256:
+  0f5b9e92914e6620d499a0b430a236e9bb03250bab4c8ff230853340e3cb9113
+Each result below names what it was made with if that is an earlier version:
+  9dbbdc1   the first version that names no newest block while it catches up; the runs used a program
+            built before a last change to one comment,
+            933386f4824366198adba2054bfbad203db30a2b060ae3e33c7564b013ec0026
+  04803c5   the version before that; the runs used a program built just before its last change, which
+            touched comments and one test,
+            999948317446f9c4af76becc5ab1291b002b351d55991fe102c7c8addd70b962
+Same machine and compilers as in part 1. The rules that decide whether data is right did not change
+since part 1. Cargo.lock is the same, zwitness-core has one addition that only tests are built with
+(history::inside_epoch; it is not in the program above), and zwitness-p2p remembers whether a peer had
+more headers.
+
+Tests and checks
+- 168 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
+  clippy with -D warnings (1.100.1 and 1.91.0) and doc with -D warnings gave no warnings.
+- The steps of .github/workflows/checks.yml were run on the machine above from a clean clone with
+  empty Rust and cargo directories, without network after the download step, and passed. That was
+  before fifteen tests were added and six changed. This is not a run on GitHub: those are shown there,
+  at the commit and the pull request, and are not repeated here.
+- [04803c5, not repeated] 16 trials in which one rule of the health report and of the limits was removed
+  or changed on purpose: a test failed in each. At first one was missed (turns given in order of
+  arrival) and two ended in a timeout instead of a failed test; the tests were extended and those trials
+  repeated.
+- 24 trials of the same kind with the code that decides when a newest block is given out: a test failed
+  in each. At first one was missed (another peer goes on where one broke off); a test was added.
+- [9dbbdc1] The tests of that version were repeated 4 times on two processor cores: no failure.
+
+A start on stored data [test]
+The problem, in commit 04803c5 and the version before it: at a start the proxy checks its stored blocks
+again. The last block of an epoch is checked on its own, and each checked height was at once given out
+as the newest block. So with data from NU7, a wallet was told 3,684,999 until the blocks after it were
+checked, and took its sync for finished there. The same happened with any height when a first round
+failed half way.
+In the tests: a proxy with stored blocks up to 3,685,020 and later headers, whose server sends no more
+blocks until the test allows it. The old program gives out 3,685,020 as the newest block and the test
+fails; the new one refuses, and gives out 3,685,118 with its hash once it is allowed to go on.
+The same at the end of the NU7 epoch: real blocks from 3,684,989 on are stored, and the peers do not
+have the block that is needed to check the ones after the epoch until the test allows it. Without the
+rule 3,684,999 is given out and the test fails. The 141,584 blocks of the epoch before them are not in the
+test data; five history nodes stand for them, and block 3,685,000 commits to those. With one byte of them
+changed it no longer fits, and with one note commitment before NU8 changed the sync stops at 3,685,000.
+So the test runs the real step between epochs, but not a sync from the beginning of NU7.
+Also in the tests: a peer sends a full message of headers and then breaks off, and the one that is left
+knows of nothing newer. Version 9dbbdc1 gave out the height it got to.
+On mainnet data, version 9dbbdc1 [not repeated in this form]: old and new program at the same time, each
+on a copy of the same stored data from NU7, each with a copy of the wallet file at 3,580,019 described
+below. A sync was started as soon as 3,684,999 was checked, once without a second try. Another program
+asked for the newest block and the server information about 30 times a second.
+                                 old (04803c5)                new
+  told as the newest block       3,684,999 for 17 s,          nothing for 18 s,
+                                 then 3,726,303               then 3,726,303
+  sync without a second try      "Synced" at 3,684,999        UNAVAILABLE, "still catching up"; the
+                                                              file stays at 3,580,019
+  sync by a program that tries   "Synced" at 3,684,999        four refusals, then "Synced" at
+    again every 5 s                                           3,726,303
+Other tests ran on the machine then. A second run of the new program alone: refused for 8 s, then
+3,726,307, and "Synced" there. The heights given out had the hashes of a public server, which was
+3 blocks ahead each time. In the second run the connection to the server failed for a moment after
+that; the proxy went on naming 3,726,307.
+The program at the top of this part, once more on stored data from NU7 with the wallet file at 3,580,019:
+nothing given out until it had caught up, 7 s after 3,684,999 was checked, then 3,726,439, with the hash
+of the public server, which was 4 blocks ahead. One try to sync ended with UNAVAILABLE and left the file
+as it was; tries every 5 s were refused twice and then ended with "Synced" at 3,726,439. The content of the
+file was not compared with a direct sync this time.
+Zkool's engine does not try again by itself when it is refused the height: the call ends with the
+error. Trying again every 5 s is what the small test program does. It was not told which height to
+expect.
+[9dbbdc1] A wallet with the same words, synced directly and without a break to 3,726,303, had equal rows
+in every table except the list of checkpoints. Three checkpoints were in both, and equal. All 28
+checkpoints of the three wallets had the hashes of a public server.
+Not shown: the application, shielded notes, and a wallet process that ends while it writes.
+
+[04803c5, not repeated] Load, with fake peers on the same machine [test], old program 7 runs, new program 6 runs
+                                                      before           after
+  header requests per second while 12 wallets keep
+    two peers busy (8 to 10 when idle)                0.0 to 1.0       5.3 to 6.3
+  1 wallet, 30 blocks                                 0.48 to 0.50 s   0.49 to 0.91 s
+  8 wallets, the same 30 blocks                       0.48 to 0.61 s   0.49 to 0.70 s
+  30 wallets, a different block each                  0.77 to 0.84 s   0.45 to 0.57 s
+  600 requests for a block that no peer sends (3 runs before, 2 after):
+    more threads than before                          994              44 to 47
+    a block checked before is then answered           not in 10 s      in 0.01 s
+    8 s after all 600 have left                       994 threads      13 to 16 threads
+The slowest figures of the new program come from one run; the cause was not looked for.
+
+[04803c5, not repeated] Fresh wallet comparison [test], one run
+The same method as in part 2, with a new data directory and two new wallets, zcash-devtool 952200c3,
+birthday 3,543,405. At height 3,726,077: 182,673 block rows in each wallet, 0 differ; 524, 524 and 523
+common checkpoints, 0 moved; roots at 3,543,696 and 3,726,077 present and equal in all three pools.
+It took longer than the run in part 2: 446 s until near the tip (165 s then) and 332 s for the first
+wallet sync (219 s then). The highest memory use seen was 2.06 GB; that is an observation, not a limit
+the program keeps. The first number has a known cause, two slow peers for
+the whole header sync (LIMITS.txt, PEERS); tests also ran on the machine at that time. The cause of the
+second is not known; another program was using the network then. Old and new were then run in turn:
+  one Zkool sync of 36,100 blocks, each on a copy of the same data without stored digests
+    before   48.0, 34.0 and 16.7 s
+    after    31.4, 23.9 and 23.3 s
+Peers, server and time of day were not under control, and the runs of one program differ more than the
+two programs do. These numbers do not settle whether the new program is faster, slower or the same.
+
+[04803c5, not repeated] Another wallet's sync engine [test]
+Zkool's example sync_bench (https://github.com/hhanh00/zkool2, commit 56c26ec3) with its public test
+words, no funds of ours, no window, a new wallet each time. At that commit the example does not choose a
+connection type and cannot reach any server; one line, .set_transport(0), was added to the local copy.
+  birthday 3,685,000, through zwitness      synced to 3,726,030, 41,031 blocks, 22.2 s (4.2 s directly)
+  birthday 3,544,000, through zwitness      synced to 3,726,130, 182,131 blocks, 14.7 s, nearly all
+                                            checked before (12.8 s directly)
+  6 wallets at once, other birthdays        all synced, 14 to 33 s
+  birthday 3,543,405                        failed: Zkool starts at 3,543,001, below the first height
+  birthday 3,400,000                        failed with zwitness's message about the first height
+  zwitness stopped 2 s into a sync          the wallet reported an error, not a finished sync; a new
+                                            wallet after a restart passed
+Only the sync was tried: not the application, and not balances.
+
+[04803c5, not repeated] The same wallet after an interruption [test], one run
+Zkool's sync engine again, at the same commit, without the application. A second small example, not
+part of Zkool, opens an existing wallet file and makes the same sync call; when that fails it tries
+again every 5 s. It started from the wallet file the stop in the last line above had left behind, at
+height 3,580,019. The file was not deleted, made again or reset; its inode stayed the same throughout.
+The heights come from the wallet file, the ranges from the wallet's own trace.
+  zwitness stopped while blocks were coming  "the block stream failed after height 3639088", then
+                                             "connection refused"; the file stood at 3,639,088
+  zwitness started again                     "zwitness has no verified blocks yet" until it was ready
+  the same wallet process went on            asked for 3,639,089 to 3,684,999, nothing below, and
+                                             reported a finished sync at 3,684,999 (see next lines)
+  next sync                                  asked for 3,685,000 to 3,726,221
+  zwitness stopped a second time             too late to cut the blocks; it cut the transaction details
+  a new wallet process, zwitness restarted   asked for 3,726,222 to 3,726,223; ended at 3,726,223
+So blocks that the file already had were not scanned again. A second wallet with the same words and
+birthday, synced directly without a break to 3,726,223, had equal rows in every table except the list
+of checkpoints, which depends on how many syncs there were.
+Not shown: note commitment trees and witnesses (this account has no shielded notes), an end of the
+wallet process while it writes, and the application's own handling of errors.
+Seen on the way: after a restart with stored data from NU7, that program first gave out 3,684,999, the
+last block before NU8, while it checked the rest. That took 7.5 to 8.6 s in three starts. This is the
+problem described in "A start on stored data", and no longer happens.
+
+The Zkool application [real wallet, no funds]
+The program at the top of this part, with stored data from NU7 and Zkool v6.42.0, not changed, on a hidden
+screen. Syncs that the app had started went on by themselves after zwitness was stopped and started
+again (two runs, and one with the app closed as well). A sync started by hand went on with the app's
+fourth retry, 131 s after the stop, without a click. Before that last run the file had the same accounts,
+keys, addresses and heights as one synced directly. What was seen, what was not counted and how to repeat it: PILOT.txt.
+
+A failed trial
+A restart at the moment of the stop signal ended with "Address already in use". The old process keeps
+its addresses until it has gone (0.14 to 0.25 s in four trials). See STOP in USAGE.txt.
+
+PART 1 AND PART 2
+The project was called vlc-proxy until 2026-12-28 and was then renamed to zwitness. The tests and
+checks were run again after the rename. The wallet comparison, the kill test and the measurements were
+not: they belong to the earlier version.
+
+PART 1: THE FIRST PUBLISHED VERSION (zwitness, commit c3db3148), 2026-12-28
+
+Source, as git object ids (compare with: git ls-tree c3db3148)
   zwitness-core    9c4d5575f9a4669e1ecb821a96a9169f268b4a30
   zwitness-p2p     dec7371e9b21ef5d6cb1aad4f7f75c70d914cf1c
   zwitness-proxy   7f0728774030faf4a192c7e20bbb144018ae0f74

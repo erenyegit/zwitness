@@ -63,9 +63,9 @@
 //!   is made up, but a wallet can miss a payment or see a stale balance.
 //! - Freshness. The served tip is the last block upstream sent that passed the checks; when
 //!   upstream falls behind the P2P header tip the proxy logs it, and `GetLightdInfo` reports
-//!   the header tip as `estimatedHeight`, but blocks are still served up to the old tip. There
-//!   is no health or data-age status: the newest header carries its time, but the proxy does
-//!   not report it, nor keep when the tips last moved. If the connected peers stall or all of
+//!   the header tip as `estimatedHeight`, but blocks are still served up to the old tip.
+//!   [`health`] reports ages and signs of trouble, to an operator and not to the wallet, and
+//!   changes nothing about what is served. If the connected peers stall or all of
 //!   them are dishonest, the header tip itself can be behind the network, and the proxy cannot
 //!   see that.
 //! - Anything before the starting activation height: requests below it are refused, and
@@ -80,11 +80,13 @@
 //!   one batch of blocks have `upstream_stall` (60 s). Verification time is not limited.
 //! - Every wallet. It was tried with zcash-devtool (`zcash_client_backend`); how other wallets
 //!   take its refusals, `UNIMPLEMENTED` methods and retryable errors has not been tried.
-//! - Resources. There is no limit on concurrent wallet requests or on the threads and memory
-//!   the checks they start use; concurrent requests for the same blocks share one full-block
-//!   fetch, others do not. It is meant for one user or a few trusted ones, not as a public
-//!   server.
+//! - Resources. [`limits`] bounds how many requests have full blocks checked at once and how
+//!   many pieces are fetched at the same moment; not bytes, connections or requests that need
+//!   no check. Concurrent requests for the same blocks share one full-block fetch. It is meant
+//!   for one user or a few trusted ones, not as a public server.
 
+pub mod health;
+pub mod limits;
 pub mod peers;
 pub mod service;
 pub mod state;
@@ -140,6 +142,16 @@ pub struct Config {
     /// Blocks per piece of a full-block check; each piece goes to one peer, pieces go to
     /// several peers at once.
     pub full_check_piece: usize,
+    /// Requests that may have full blocks checked at the same time, in all and from one
+    /// connection (`limits`).
+    pub max_checks: usize,
+    pub max_checks_per_client: usize,
+    /// How many more may wait for a place, and how long, before they are refused with a
+    /// retryable error. This is the wait for a place only, not a deadline for the request. It is
+    /// shorter than the shortest deadline seen in a wallet (10 s for single calls in Zodl's
+    /// Android SDK), so that a wallet refused here gets the reason.
+    pub max_checks_waiting: usize,
+    pub check_wait: Duration,
     /// Directory for the header, block and witness files (`store`); `None`: keep nothing on
     /// disk.
     pub data_dir: Option<std::path::PathBuf>,
@@ -160,6 +172,10 @@ impl Config {
             poll: Duration::from_secs(15),
             full_block_check: true,
             full_check_piece: 64,
+            max_checks: 32,
+            max_checks_per_client: 16,
+            max_checks_waiting: 256,
+            check_wait: Duration::from_secs(8),
             data_dir: None,
         }
     }
