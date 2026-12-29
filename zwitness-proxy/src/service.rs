@@ -413,7 +413,7 @@ impl ProxyService {
             None => {
                 let claimed = raw.height;
                 if claimed == 0 || claimed == u64::MAX {
-                    Ok(TxAt::Height(claimed))
+                    newest_of(&v).map(|_| TxAt::Height(claimed))
                 } else if claimed < start as u64 {
                     Err(Status::failed_precondition(format!(
                         "upstream says this transaction is mined at {claimed}, before the verified range (from {start})"
@@ -776,12 +776,18 @@ impl CompactTxStreamer for ProxyService {
         let want: [u8; 32] = f.hash.as_slice().try_into().map_err(|_| {
             Status::invalid_argument("GetTransaction: only a 32-byte txid is supported")
         })?;
-        let raw = up!(self.get_transaction(TxFilter {
+        let raw = match up!(self.get_transaction(TxFilter {
             block: None,
             index: 0,
             hash: want.to_vec(),
-        }))?
-        .into_inner();
+        })) {
+            Err(e) if e.code() == tonic::Code::NotFound => {
+                // it may be in a block that is not checked yet
+                self.newest()?;
+                return Err(e);
+            }
+            r => r?.into_inner(),
+        };
         let height = self.checked_tx(client, &raw, Some(want)).await?;
         Ok(Response::new(RawTransaction {
             data: raw.data,
@@ -867,9 +873,12 @@ impl CompactTxStreamer for ProxyService {
                 .chain
                 .as_ref()
                 .ok_or_else(|| Status::unavailable("no header chain yet"))?;
-            chain
-                .height_of(&want)
-                .ok_or_else(|| Status::not_found("block hash is not in the verified chain"))?
+            chain.height_of(&want).ok_or_else(|| {
+                // the newest headers may be missing until the proxy has caught up
+                newest_of(&v)
+                    .err()
+                    .unwrap_or_else(|| Status::not_found("block hash is not in the verified chain"))
+            })?
         } else {
             id.height
                 .try_into()

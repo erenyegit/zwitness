@@ -75,8 +75,8 @@ cargo +1.97.1 build --release --locked -p zwitness-proxy
 ```
 
 By default zwitness uses the server `https://zec.rocks:443` and listens on
-`127.0.0.1:9067`. The first start took about three minutes in one test. Until the first
-blocks are verified, wallet requests return `UNAVAILABLE`.
+`127.0.0.1:9067`. The first start took about three minutes in one test. After each start,
+requests that need the newest block return `UNAVAILABLE` until zwitness has caught up.
 
 Then, in another terminal, sync an existing `zcash-devtool` wallet through it:
 

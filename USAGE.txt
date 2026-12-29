@@ -28,8 +28,8 @@ peers from DNS seeders.
 There is no --help option; this list is complete except for --no-full-block-check (SCOPE.txt).
 After each start the proxy first checks its stored blocks and fetches the missing ones. Until it has
 caught up, wallet calls that need the newest block return UNAVAILABLE. Try again later; a wallet may not
-do that by itself. The log then says "caught up", and /health is no longer "starting". Then point the
-wallet at the proxy, for example:
+do that by itself. The log then says "caught up", and the reasons in /health contain neither
+"nothing_served" nor "catching_up". Then point the wallet at the proxy, for example:
     zcash-devtool wallet -w WALLET_DIR sync -s 127.0.0.1:9067
 The wallet's birthday must be 3,543,405 or later (3,685,000 with --from nu8).
 

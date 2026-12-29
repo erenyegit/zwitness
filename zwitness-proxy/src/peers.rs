@@ -148,19 +148,19 @@ impl PeerPool {
 
     /// Connects new peers in parallel until `target` are connected or candidates run out.
     pub fn refill(&self) -> usize {
+        if self.connected() >= self.target {
+            return 0;
+        }
+        // without the lock: DNS can take long, and the health report needs the pool meanwhile
+        let all: Vec<SocketAddr> = match &self.source {
+            PeerSource::Fixed(v) => v.clone(),
+            PeerSource::Seeds => zwitness_p2p::seeds::resolve_mainnet()
+                .into_iter()
+                .map(|(a, _)| a)
+                .collect(),
+        };
         let candidates: Vec<SocketAddr> = {
             let mut g = self.inner.lock().unwrap();
-            let need = self.target.saturating_sub(g.in_use.len());
-            if need == 0 {
-                return 0;
-            }
-            let all: Vec<SocketAddr> = match &self.source {
-                PeerSource::Fixed(v) => v.clone(),
-                PeerSource::Seeds => zwitness_p2p::seeds::resolve_mainnet()
-                    .into_iter()
-                    .map(|(a, _)| a)
-                    .collect(),
-            };
             let now = Instant::now();
             g.tried.retain(|_, t| now.duration_since(*t) < RETRY_AFTER);
             let fresh: Vec<SocketAddr> = all

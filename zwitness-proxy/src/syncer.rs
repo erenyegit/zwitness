@@ -85,8 +85,12 @@ pub struct Syncer {
     /// Whether upstream's tip was last seen `BEHIND` or more blocks behind the P2P
     /// header tip (logged when this changes).
     upstream_behind: bool,
-    /// In the last turn of this round's header sync a peer answered and nobody had more.
+    /// In the last turn of this round's header sync a peer answered, and no peer is known to
+    /// have more (`more_after`).
     headers_answered: bool,
+    /// A peer that had more headers after this height when it was last heard of. Its connection
+    /// may have broken since, and the peers that are left may be behind it.
+    more_after: Option<(SocketAddr, u32)>,
 }
 
 /// Least number of peers asked for the block a commitment check needs (see
@@ -169,7 +173,8 @@ fn display_hex(h: [u8; 32]) -> String {
 /// Whether a round got to the end of what was offered in it.
 ///
 /// `headers_answered`: the headers come from a peer that answered in this round until it had no
-/// more. Those read from disk are as old as the last run. `fetched`: everything from disk and
+/// more, and no peer broke off with more to come. Those read from disk are as old as the last
+/// run. `fetched`: everything from disk and
 /// upstream is stored, up to upstream's tip or the block below the newest header, whichever is
 /// lower. Without that, for example with upstream down, the checked blocks must reach the block
 /// below the newest header.
@@ -222,6 +227,7 @@ impl Syncer {
             marks: Vec::new(),
             upstream_behind: false,
             headers_answered: false,
+            more_after: None,
         }
     }
 
@@ -503,7 +509,13 @@ impl Syncer {
                     break;
                 };
                 let t0 = Instant::now();
-                match sync_from_peer_for(&mut p, chain, HEADER_TURN) {
+                let r = sync_from_peer_for(&mut p, chain, HEADER_TURN);
+                if p.has_more_headers() {
+                    self.more_after = Some((p.addr, chain.tip_height()));
+                } else if r.is_ok() && self.more_after.is_some_and(|(a, _)| a == p.addr) {
+                    self.more_after = None; // that was all it had
+                }
+                match r {
                     Ok(r) => {
                         self.shared.health.peer_answered(p.addr);
                         self.headers_answered = true;
@@ -545,6 +557,11 @@ impl Syncer {
                 }
             }
         }
+        // answered by any later header: whoever sent it went on to the end of its own
+        if self.more_after.is_some_and(|(_, h)| h < chain.tip_height()) {
+            self.more_after = None;
+        }
+        self.headers_answered &= self.more_after.is_none();
         if let Some(store) = self.store.as_mut()
             && let Err(e) = store.save(chain)
         {

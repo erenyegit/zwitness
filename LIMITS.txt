@@ -33,14 +33,19 @@ HEALTH REPORT (--health)
 START
 - Until the proxy has caught up once, it does not say what the newest block is. Calls whose answer
   depends on that return the retryable UNAVAILABLE: GetLatestBlock, GetLightdInfo,
-  GetLatestTreeState, GetSubtreeRoots, the UTXO calls, address queries without an end, and
-  GetTransaction for a transaction that would otherwise look not mined. Blocks already checked can be
-  asked for by height.
-- Caught up means: in one round a peer answered for headers until it had no more, and everything
-  stored on disk and offered by the server up to those headers is checked. It does not mean that this
-  is the network's newest block. A server that names an old tip, or peers that hold back headers, can
-  still make an old height look like the newest one. GetLightdInfo shows the newest checked header
-  as the estimated height.
+  GetLatestTreeState, GetSubtreeRoots, the UTXO calls, address queries without an end, a tree state
+  for an unknown block hash, and GetTransaction for a transaction that would otherwise look not mined
+  or unknown. That includes one that really waits in the mempool. Blocks already checked can be asked
+  for by height.
+- Caught up means: in one round a peer answered for headers until it had no more, no peer broke off
+  with more to come, and everything stored on disk and offered by the server up to those headers is
+  checked. It does not mean that this is the network's newest block. A server that names an old tip,
+  or peers that hold back headers, can still make an old height look like the newest one. A server
+  that names a higher block than the newest header does not hold it up, and neither does another branch
+  that a peer has not finished sending. GetLightdInfo shows the newest checked header as the estimated
+  height.
+- Afterwards, "not mined" and "not found" from GetTransaction are what the server says, unless the
+  transaction is in a checked block and the server sends it. They are not checked.
 - What was offered is asked for at the beginning of a round, so the first height given out is older by
   the time that round took. It was 3 blocks behind a public server in two starts with stored data.
 - If the server cannot be reached at a start, or keeps sending data that fails a check, the calls above
@@ -48,7 +53,9 @@ START
   earlier version gave out the last checked height in that case.
 - After it has caught up, the proxy goes on naming its newest checked block when it falls behind. If
   an old block then fails its full-block check, that block and all later ones are dropped and fetched
-  again, and the height given out goes back until the round is done.
+  again. The height given out goes back to the block before it, and stays there for as long as the
+  server is down or sends bad data. On the way up it can stop at a height in between, such as
+  3,684,999, the end of the NU7 epoch. The protection at the start does not apply then.
 
 PEERS
 - New peers are looked for once in each sync round, and the first header sync is one round. If it

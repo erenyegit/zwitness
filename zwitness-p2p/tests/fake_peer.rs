@@ -38,6 +38,8 @@ enum Mode {
     WrongBlock,
     /// after this many answers, is on another chain: the headers after `upto`
     SwitchAfter(usize),
+    /// closes the connection instead of giving another answer after this many
+    LeaveAfter(usize),
 }
 
 /// Starts a fake peer serving `headers[..upto]`. Returns its address.
@@ -84,6 +86,9 @@ fn fake_peer_counting(
             match cmd.as_str() {
                 "getheaders" => {
                     let before = asked.fetch_add(1, SeqCst);
+                    if matches!(mode, Mode::LeaveAfter(k) if before >= k) {
+                        return;
+                    }
                     let all = match mode {
                         Mode::SwitchAfter(k) if before >= k => &all[upto..],
                         _ => &all[..upto],
@@ -542,11 +547,35 @@ fn a_sync_turn_ends_and_the_next_peer_goes_on() {
     let mut a = connect(fake_peer_of(real.clone(), real.len(), Mode::Honest));
     let r = sync_from_peer_for(&mut a, &mut chain, Duration::ZERO).unwrap();
     assert!(r.more && r.added > 0, "{r:?}");
+    assert!(a.has_more_headers());
     assert!(chain.tip_height() < 3_685_310);
     let mut b = connect(fake_peer_of(real.clone(), real.len(), Mode::Honest));
     let r = sync_from_peer_for(&mut b, &mut chain, Duration::from_secs(60)).unwrap();
     assert!(!r.more);
+    assert!(!b.has_more_headers());
     assert_eq!(chain.tip().hash(), real.last().unwrap().hash());
+    sync_from_peer(&mut a, &mut chain).unwrap();
+    assert!(!a.has_more_headers(), "asked again, and that was all");
+}
+
+/// What a peer had more of is known after its connection breaks, on our branch and on one that
+/// replaced it. Headers that fail a check are no sign of more.
+#[test]
+fn a_peer_that_breaks_off_had_more_headers() {
+    let real = long_headers();
+    // it answers once; the branch of one easy header is replaced by the first answer
+    for branch in [0, 1] {
+        let mut chain = chain_with_branch(3_685_115, branch, EASY);
+        let mut p = connect(fake_peer_of(real.clone(), real.len(), Mode::LeaveAfter(1)));
+        assert!(!p.has_more_headers());
+        sync_from_peer(&mut p, &mut chain).unwrap_err();
+        assert!(chain.tip_height() > 3_685_116, "the first answer is kept");
+        assert!(p.has_more_headers(), "branch of {branch}");
+    }
+    let mut chain = chain_with_branch(3_685_115, 0, EASY);
+    let mut p = connect(fake_peer_of(real.clone(), real.len(), Mode::Corrupt(150)));
+    sync_from_peer(&mut p, &mut chain).unwrap_err();
+    assert!(!p.has_more_headers());
 }
 
 /// A branch that takes longer than a turn: it is not taken while it has less work, what was

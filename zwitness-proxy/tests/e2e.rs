@@ -22,6 +22,7 @@ use zwitness_core::compact::{CompactBlock, CompactTx};
 use zwitness_core::fullblock::parse_full_block;
 use zwitness_core::header::BlockHeader;
 use zwitness_p2p::codec::{self, read_message};
+use zwitness_p2p::sync::Checkpoint;
 use zwitness_proxy::health::{self, Clock, ErrorKind, Reason, State, SystemClock};
 use zwitness_proxy::rpc::compact_tx_streamer_client::CompactTxStreamerClient;
 use zwitness_proxy::rpc::compact_tx_streamer_server::{CompactTxStreamer, CompactTxStreamerServer};
@@ -38,16 +39,38 @@ const FIX: &str = concat!(
 const H0: u32 = 3_685_000;
 const UP_TIP: u32 = 3_685_118;
 
+/// First of the blocks before `H0` in the fixtures: the last ones of the NU7 epoch.
+const NU7_END: u32 = H0 - 11;
+
 fn headers() -> Vec<BlockHeader> {
-    std::fs::read(format!("{FIX}/headers.bin"))
+    read_headers("headers.bin")
+}
+
+fn read_headers(file: &str) -> Vec<BlockHeader> {
+    std::fs::read(format!("{FIX}/{file}"))
         .unwrap()
         .chunks(1487)
         .map(|c| BlockHeader::parse(c).unwrap())
         .collect()
 }
 
+/// The headers from `first` (`H0` or `NU7_END`) on.
+fn headers_from(first: u32) -> Vec<BlockHeader> {
+    let mut all = Vec::new();
+    if first < H0 {
+        all = read_headers(&format!("headers_{first}.bin"));
+        assert_eq!(all.len() as u32, H0 - first);
+    }
+    all.extend(headers());
+    all
+}
+
 fn compact() -> BTreeMap<u32, CompactBlock> {
-    let b = std::fs::read(format!("{FIX}/compact.bin")).unwrap();
+    read_compact("compact.bin")
+}
+
+fn read_compact(file: &str) -> BTreeMap<u32, CompactBlock> {
+    let b = std::fs::read(format!("{FIX}/{file}")).unwrap();
     let (mut m, mut i) = (BTreeMap::new(), 0);
     while i < b.len() {
         let h = u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
@@ -63,7 +86,11 @@ fn full_raw(h: u32) -> Option<Vec<u8>> {
 }
 
 fn treestate() -> TreeState {
-    let s = std::fs::read_to_string(format!("{FIX}/treestate_3684999.json")).unwrap();
+    read_treestate(H0 - 1)
+}
+
+fn read_treestate(height: u32) -> TreeState {
+    let s = std::fs::read_to_string(format!("{FIX}/treestate_{height}.json")).unwrap();
     let f = |k: &str| {
         let key = format!("\"{k}\": \"");
         let i = s.find(&key).unwrap() + key.len();
@@ -71,7 +98,7 @@ fn treestate() -> TreeState {
     };
     TreeState {
         network: "main".into(),
-        height: (H0 - 1) as u64,
+        height: height as u64,
         hash: f("hash"),
         time: 0,
         sapling_tree: f("sapling"),
@@ -202,6 +229,27 @@ enum PeerKind {
     BadAuth,
     /// right header, one transaction byte changed (does not parse or fails the merkle root)
     BadTxs,
+    /// knows the chain from `NU7_END` on, and does not have the block `HeldBack` names
+    FromNu7(&'static HeldBack),
+    /// knows more headers than one message holds; closes the connection when it is asked for
+    /// the second one, while `HeldBack` names a height
+    BreaksOff(&'static HeldBack),
+}
+
+/// Height of a block that peers say they do not have, for as long as the test wants (0: none).
+#[derive(Debug, Default)]
+struct HeldBack {
+    height: AtomicU32,
+    /// how often it was asked for
+    asked: AtomicUsize,
+    /// whether a `BreaksOff` peer sent the first headers of a sync
+    began: AtomicBool,
+}
+
+impl PartialEq for HeldBack {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
 }
 
 /// `raw` with one byte of auth data changed: parses, same header and txids, another
@@ -250,7 +298,14 @@ fn fake_peer_kind(kind: PeerKind) -> (SocketAddr, Arc<AtomicUsize>) {
 static GETHEADERS: AtomicUsize = AtomicUsize::new(0);
 
 fn serve_peer(mut s: std::net::TcpStream, kind: PeerKind, getdata: Arc<AtomicUsize>) {
-    let all = headers();
+    let first = match kind {
+        PeerKind::FromNu7(_) => NU7_END,
+        _ => H0,
+    };
+    let all = match kind {
+        PeerKind::BreaksOff(_) => read_headers("headers_long.bin"),
+        _ => headers_from(first),
+    };
     let parent = all[0].prev_hash();
     let send = |s: &mut std::net::TcpStream, cmd: &str, p: &[u8]| {
         let _ = s.write_all(&codec::encode(cmd, p));
@@ -292,6 +347,14 @@ fn serve_peer(mut s: std::net::TcpStream, kind: PeerKind, getdata: Arc<AtomicUsi
                         }
                     })
                     .unwrap_or(0);
+                if let PeerKind::BreaksOff(held) = kind {
+                    if start == 0 {
+                        held.began.store(true, SeqCst);
+                    } else if held.height.load(SeqCst) > 0 {
+                        held.asked.fetch_add(1, SeqCst);
+                        return;
+                    }
+                }
                 let end = (start + 160).min(all.len());
                 let mut out = Vec::new();
                 codec::write_compact_size(&mut out, (end - start) as u64);
@@ -317,8 +380,15 @@ fn serve_peer(mut s: std::net::TcpStream, kind: PeerKind, getdata: Arc<AtomicUsi
                     } else {
                         all.iter()
                             .position(|x| x.hash() == hash)
-                            .map(|i| H0 + i as u32)
+                            .map(|i| first + i as u32)
                     };
+                    if let PeerKind::FromNu7(held) = kind
+                        && h == Some(held.height.load(SeqCst))
+                    {
+                        held.asked.fetch_add(1, SeqCst);
+                        missing.push(hash);
+                        continue;
+                    }
                     if let PeerKind::SilentFor(t) = kind {
                         if h == Some(t) {
                             continue;
@@ -383,6 +453,8 @@ enum Mode {
     DropTx(u32),
     /// GetTransaction claims height + 1
     TxWrongHeight,
+    /// GetTransaction says that every transaction is not mined yet
+    TxUnmined,
     /// GetTransaction returns another transaction
     TxSwap,
     /// starting tree state with a different (valid) Sapling tree
@@ -675,6 +747,7 @@ impl CompactTxStreamer for FakeUp {
                 data,
                 height: (h + 1) as u64,
             },
+            Mode::TxUnmined => RawTransaction { data, height: 0 },
             Mode::TxSwap => {
                 let other = self
                     .txs
@@ -786,10 +859,10 @@ impl CompactTxStreamer for FakeUp {
             }
             return Ok(Response::new(t));
         }
-        if h != H0 - 1 {
+        if h != H0 - 1 && h != NU7_END - 1 {
             return Err(Status::not_found("fake has no tree state there"));
         }
-        Ok(Response::new(change_start(treestate(), self.mode)))
+        Ok(Response::new(change_start(read_treestate(h), self.mode)))
     }
     async fn get_latest_tree_state(
         &self,
@@ -1132,9 +1205,11 @@ async fn start_peers_valve(
     Arc<Shared>,
 ) {
     let hs = headers();
+    let mut blocks = compact();
+    blocks.append(&mut read_compact(&format!("compact_{NU7_END}.bin")));
     let up = FakeUp {
         mode,
-        blocks: compact(),
+        blocks,
         txs: raw_txs(),
         tip_hash: hs[(UP_TIP - H0) as usize].hash(),
         altered: AtomicBool::new(false),
@@ -2896,7 +2971,17 @@ async fn trickling_upstream_does_not_hold_the_syncer() {
     wait_state(&shared, "checked anything", |v| v.checked_tip.is_some()).await;
     let first = shared.v.read().unwrap().checked_tip.unwrap();
     assert!(first < UP_TIP, "{first}");
-    wait_tip(&mut w, UP_TIP).await;
+    // and a wallet is not told that this is the end of the chain
+    loop {
+        match soon(w.get_latest_block(ChainSpec {})).await {
+            Ok(b) => {
+                assert_eq!(b.into_inner().height, UP_TIP as u64);
+                break;
+            }
+            Err(e) => assert_eq!(e.code(), Code::Unavailable, "{e}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }
 
 /// A wallet that leaves an address stream upstream is slow with ends the upstream call too.
@@ -4012,6 +4097,24 @@ async fn calls_while_only_a_part_is_checked() {
     shared.v.write().unwrap().truncate(CUT);
     let e = soon(w.get_transaction(get(&high))).await.unwrap_err();
     assert_eq!(e.code(), Code::Unavailable, "{e}");
+    // nor when upstream says that it is not mined, or that there is no such transaction
+    let (svc0, shared0, _hold) = service_without_syncer(Mode::TxUnmined, false).await;
+    let mut w0 = serve_service(svc0).await;
+    shared0.v.write().unwrap().truncate(CUT);
+    shared0.v.write().unwrap().caught_up = false;
+    let e = soon(w0.get_transaction(get(&high))).await.unwrap_err();
+    assert_eq!(e.code(), Code::Unavailable, "{e}");
+    let r = soon(w0.get_transaction(get(&low))).await.unwrap();
+    assert_eq!(r.into_inner().height, low_h, "known better here");
+    let e = soon(w.get_transaction(get(&[7; 32]))).await.unwrap_err();
+    assert_eq!(e.code(), Code::Unavailable, "{e}");
+    // a block hash that is not known may be that of a newer block
+    let by_hash = BlockId {
+        height: 0,
+        hash: vec![7; 32],
+    };
+    let e = soon(w.get_tree_state(by_hash.clone())).await.unwrap_err();
+    assert_eq!(e.code(), Code::Unavailable, "{e}");
 
     // a wallet leaves in the middle of a range of checked blocks
     let r = BlockRange {
@@ -4032,6 +4135,166 @@ async fn calls_while_only_a_part_is_checked() {
     assert_eq!(above.code(), Code::OutOfRange, "{above}");
     let r = soon(w.get_transaction(get(&high))).await.unwrap();
     assert_eq!(r.into_inner().height, 0);
+    shared0.v.write().unwrap().caught_up = true;
+    let r = soon(w0.get_transaction(get(&high))).await.unwrap();
+    assert_eq!(r.into_inner().height, 0);
+    let e = soon(w.get_transaction(get(&[7; 32]))).await.unwrap_err();
+    assert_eq!(e.code(), Code::NotFound, "{e}");
+    let e = soon(w.get_tree_state(by_hash)).await.unwrap_err();
+    assert_eq!(e.code(), Code::NotFound, "{e}");
+}
+
+/// A peer sends a full message of headers and breaks off when it is asked for the next one; the
+/// peer that is left knows of nothing newer. The proxy knows that there was more, so the height
+/// it got to is one on the way, however many rounds pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn headers_that_broke_off_in_the_middle_do_not_count_as_all_of_them() {
+    let held: &'static HeldBack = Box::leak(Box::default());
+    held.height.store(1, SeqCst);
+    let kinds = [PeerKind::BreaksOff(held), PeerKind::NoHeaders];
+    let (mut w, _, shared) = start_peers_with(Mode::Honest, &kinds, 64, None, |_| {}).await;
+    wait_state(&shared, "checked all blocks upstream has", |v| {
+        v.checked_tip == Some(UP_TIP)
+    })
+    .await;
+    let n = held.asked.load(SeqCst);
+    wait_state(&shared, "tried again", |_| held.asked.load(SeqCst) >= n + 3).await;
+    let e = soon(w.get_latest_block(ChainSpec {})).await.unwrap_err();
+    assert_eq!(e.code(), Code::Unavailable, "{e}");
+    held.height.store(0, SeqCst);
+    wait_tip(&mut w, UP_TIP).await;
+}
+
+/// The peer that broke off does not have to come back: headers after that height from any other
+/// peer, up to the end of what it has, do as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_peer_can_go_on_where_one_broke_off() {
+    let held: [&'static HeldBack; 2] = std::array::from_fn(|_| &*Box::leak(Box::default()));
+    for h in held {
+        h.height.store(1, SeqCst);
+    }
+    let kinds = [
+        PeerKind::BreaksOff(held[0]),
+        PeerKind::BreaksOff(held[1]),
+        PeerKind::NoHeaders,
+    ];
+    let (mut w, _, shared) = start_peers_with(Mode::Honest, &kinds, 64, None, |_| {}).await;
+    wait_state(&shared, "asked both for more", |v| {
+        v.checked_tip == Some(UP_TIP) && held.iter().all(|h| h.asked.load(SeqCst) >= 2)
+    })
+    .await;
+    assert!(!shared.v.read().unwrap().caught_up);
+    let other = held
+        .iter()
+        .find(|h| !h.began.load(SeqCst))
+        .expect("one of them sent the first headers");
+    other.height.store(0, SeqCst);
+    wait_tip(&mut w, UP_TIP).await;
+}
+
+// ---------------------------------------------------------------- the end of an epoch
+
+/// A proxy whose blocks begin 11 blocks before NU8, inside the NU7 epoch (see
+/// `history::inside_epoch`), with real blocks on both sides of the activation.
+async fn start_before_nu8(
+    mode: Mode,
+    held: &'static HeldBack,
+    data_dir: Option<std::path::PathBuf>,
+) -> (CompactTxStreamerClient<Channel>, Arc<Shared>) {
+    let nodes = std::fs::read(format!("{FIX}/history_{}.bin", NU7_END - 1)).unwrap();
+    zwitness_core::history::inside_epoch::allow(NU7_END, &nodes);
+    let hs = headers_from(NU7_END);
+    let last = zwitness_core::daa::CONTEXT_LEN - 1;
+    let (w, _, shared) = start_peers_with(mode, &[PeerKind::FromNu7(held); 2], 64, data_dir, |c| {
+        c.checkpoint = Checkpoint {
+            height: NU7_END + last as u32,
+            hash: hs[last].hash(),
+            context_parent: hs[0].prev_hash(),
+        };
+    })
+    .await;
+    (w, shared)
+}
+
+/// The last block of an epoch is checked on its own, by the block that activates the next one.
+/// At a start this happens in the middle of the stored blocks. The peers do not have the block
+/// that is needed to check the rest until the test lets them, so the proxy stays there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_of_an_epoch_is_not_given_out_as_the_newest_block() {
+    let held: &'static HeldBack = Box::leak(Box::default());
+    let d = data_dir("epoch-end");
+    let (mut w, _) = start_before_nu8(Mode::Honest, held, Some(d.clone())).await;
+    wait_tip(&mut w, UP_TIP).await;
+    let stored = (UP_TIP - NU7_END + 1) as usize;
+    wait_block_file(&d.join(format!("blocks-{NU7_END}.bin")), stored).await;
+
+    let held: &'static HeldBack = Box::leak(Box::default());
+    held.height.store(UP_TIP + 1, SeqCst);
+    let d = copied(&d, "epoch-end-again");
+    let (mut w, shared) = start_before_nu8(Mode::Honest, held, Some(d)).await;
+    let done = Arc::new(AtomicBool::new(false));
+    let asking = {
+        let (mut w, done) = (another_wallet(&shared).await, done.clone());
+        tokio::spawn(async move {
+            let mut tips = Vec::new();
+            while !done.load(SeqCst) {
+                match soon(w.get_latest_block(ChainSpec {})).await {
+                    Ok(b) => tips.push(b.into_inner()),
+                    Err(e) => assert_eq!(e.code(), Code::Unavailable, "{e}"),
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            tips
+        })
+    };
+    wait_state(&shared, "checked the epoch and stored the rest", |v| {
+        v.checked_tip == Some(H0 - 1) && v.store_tip() == Some(UP_TIP)
+    })
+    .await;
+    let n = held.asked.load(SeqCst);
+    wait_state(&shared, "tried again", |_| held.asked.load(SeqCst) >= n + 3).await;
+    assert_eq!(shared.v.read().unwrap().checked_tip, Some(H0 - 1));
+    let e = soon(w.get_latest_block(ChainSpec {}))
+        .await
+        .map(|b| b.into_inner().height)
+        .expect_err("the end of the epoch was given out as the newest block");
+    assert_eq!(e.code(), Code::Unavailable, "{e}");
+    for (name, code) in calls_about_the_tip(&mut w).await {
+        assert_eq!(code, Some(Code::Unavailable), "{name}");
+    }
+
+    held.height.store(0, SeqCst);
+    wait_tip(&mut w, UP_TIP).await;
+    done.store(true, SeqCst);
+    let hash = headers()[(UP_TIP - H0) as usize].hash().to_vec();
+    for t in soon(asking).await.unwrap() {
+        assert_eq!((t.height, &t.hash), (UP_TIP as u64, &hash));
+    }
+}
+
+/// The block that activates an upgrade commits to the whole epoch before it: a note commitment
+/// changed in that epoch stops the sync there, and nothing of it is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_commitment_is_found_at_the_end_of_its_epoch() {
+    let h = read_compact(&format!("compact_{NU7_END}.bin"))
+        .into_iter()
+        .find(|(h, b)| *h > NU7_END && b.vtx.iter().any(has_shielded_output))
+        .expect("an output before NU8")
+        .0;
+    let held: &'static HeldBack = Box::leak(Box::default());
+    let (mut w, shared) = start_before_nu8(Mode::Commitment(h), held, None).await;
+    wait_state(&shared, "refused the blocks", |v| {
+        v.commitment_rejections > 1
+    })
+    .await;
+    {
+        let v = shared.v.read().unwrap();
+        assert_eq!(v.checked_tip, None);
+        let e = v.last_error.clone().unwrap_or_default();
+        assert!(e.contains(&format!("commitments in block {H0} ")), "{e}");
+    }
+    let e = soon(w.get_block(block_id(NU7_END))).await.unwrap_err();
+    assert_eq!(e.code(), Code::Unavailable, "{e}");
 }
 
 // ---------------------------------------------------------------- health

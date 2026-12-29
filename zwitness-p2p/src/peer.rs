@@ -24,6 +24,8 @@ pub struct Peer {
     timeout: Duration,
     /// A competing branch this peer has sent part of (`sync::sync_from_peer_for`).
     pub(crate) branch: Option<HeaderChain>,
+    /// See [`Peer::has_more_headers`].
+    pub(crate) more: bool,
 }
 
 fn io_err(e: std::io::Error) -> Error {
@@ -59,6 +61,12 @@ fn fresh_nonce() -> u64 {
 }
 
 impl Peer {
+    /// True if the last headers taken from this peer filled a whole message and it was not
+    /// asked, or did not answer, since then: it has more, as far as anyone can tell.
+    pub fn has_more_headers(&self) -> bool {
+        self.more
+    }
+
     /// Connects and completes the version/verack handshake.
     pub fn connect(addr: SocketAddr, timeout: Duration) -> Result<Peer> {
         let stream = TcpStream::connect_timeout(&addr, timeout).map_err(io_err)?;
@@ -82,6 +90,7 @@ impl Peer {
             },
             timeout,
             branch: None,
+            more: false,
         };
         peer.send(
             "version",
