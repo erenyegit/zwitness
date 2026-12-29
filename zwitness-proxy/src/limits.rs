@@ -7,14 +7,16 @@
 //!   `max_checks_per_client` from one connection. More of them wait, without a thread, for up to
 //!   `check_wait`, at most `max_checks_waiting` at a time. A request that gets no place is
 //!   refused with a retryable error; it is never answered from data that was not checked.
+//!   `check_wait` is only the wait for a place, not a deadline for the request.
 //! - pieces fetched and compared at the same moment ([`Check::turn`]): at most as many as peers
 //!   are connected (and `target_peers`). Turns go to the connection that has the fewest, then to
 //!   the request that has the fewest, then to the longest waiting, so a long range does not
 //!   keep a single block of another wallet waiting for its end.
 //!
-//! Not limited here: bytes (a piece is `full_check_piece` blocks of any size), requests that
-//! need no check, connections, and how long an admitted request waits for its turns. A wallet
-//! that opens several connections counts once for each.
+//! Not limited here: bytes and memory (a piece is `full_check_piece` blocks of any size),
+//! requests that need no check, connections, and how long an admitted request waits for its
+//! turns. The limit per connection is not one per user: a wallet that opens several connections
+//! counts once for each.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::SocketAddr;

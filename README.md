@@ -101,8 +101,9 @@ some wallets round it down, see [SCOPE.txt](SCOPE.txt).
 - **Peers.** It needs at least one connected peer that follows the real network.
 - **Privacy.** It does not add any. The server still sees transaction lookups, transparent
   addresses and the transactions you send.
-- **Local use.** It limits the expensive checks but not connections or memory, and is not
-  ready to run as a public server.
+- **Local use.** It limits the expensive full-block checks, per connection and in total. It
+  does not limit users, connections, memory or the amount of data, and is not ready to run
+  as a public server.
 - **Not yet tested:** receiving and spending. Only syncing with an empty, view-only
   account has been tested.
 

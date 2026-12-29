@@ -1,7 +1,8 @@
 //! What the proxy knows about its own progress, and how old it is.
 //!
 //! This only reports. It does not change what is served: a wallet gets the same answers whether
-//! the state is `working` or `error`.
+//! the state is `working` or `error`. The HTTP status is 200 in every state; a monitor has to
+//! read `state`.
 //!
 //! `working` means that nothing in [`Reason`] applies. It does not mean that the header tip is
 //! the network's tip: the proxy sees only what its peers show it, and peers that all follow the

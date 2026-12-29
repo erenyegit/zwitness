@@ -3,7 +3,7 @@ ROADMAP
 Plans, not features. What works today is in SCOPE.txt and LIMITS.txt. The aim is a part that wallet
 developers can use to check chain data on their own. Order and dates can change.
 
-1. AUTOMATIC CHECKS (written; first run on GitHub still open)
+1. AUTOMATIC CHECKS (written; results are shown on GitHub)
    Benefit     a change that breaks a check is seen before it is used
    Needs       a push to GitHub
    Guarantee   none changes
@@ -17,11 +17,13 @@ developers can use to check chain data on their own. Order and dates can change.
    Guarantee   none changes; what is served is the same
    Risk        "working" is read as "at the tip of the network", which it does not mean
    Next        decide whether a wallet should be told, and how. Refusing to serve old data is another
-               decision: it would stop a wallet that could still show verified, older data
+               decision: it would stop a wallet that could still show verified, older data.
+               Also open: whether to serve the old height during a start (LIMITS.txt, START)
    Done when   the states match what happened in the trial of PILOT.txt, steps A5 to A7
 
 3. LIMITS ON WORK (first version works: full-block checks)
-   Benefit     one client or a silent peer no longer stops the others or the header sync
+   Benefit     in the load tests one client or a silent peer no longer stopped the others or the
+               header sync
    Guarantee   none changes: over the limit a request waits or gets a retryable error, never
                unchecked data
    Risk        numbers that do not fit a real wallet

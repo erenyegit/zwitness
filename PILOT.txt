@@ -1,7 +1,8 @@
 PLAN FOR A TRIAL WITH A REAL WALLET
 
-This is a plan. Only parts of A2, A3, A5 and A10 have been run, with the sync engine alone and not the
-application (EVIDENCE.txt, part 0). The rest has not been tried.
+This is a plan. Parts of A2, A3 and A10 and step A5 have been run, but only with the sync engine and not
+with the application (EVIDENCE.txt, part 0). No step counts as passed until the application has done
+it.
 
 WHY ZKOOL ON A DESKTOP FIRST
 Read in the source of https://github.com/hhanh00/zkool2, commit 56c26ec3 (2026-12-28):

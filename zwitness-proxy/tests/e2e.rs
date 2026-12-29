@@ -3440,6 +3440,21 @@ async fn requests_over_the_limit_wait_for_a_place() {
     assert_eq!(shared.checks.load(), Default::default());
 }
 
+/// `check_wait` is the wait for a place, not a deadline: a check that takes longer is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_wait_for_a_place_is_no_deadline_for_the_check() {
+    let wait = std::time::Duration::from_millis(50);
+    let (mut w, _, _) = start_peers_with(Mode::Honest, &[PeerKind::Slow(300); 2], 1, None, |c| {
+        c.check_wait = wait;
+    })
+    .await;
+    wait_tip(&mut w, UP_TIP).await;
+    let t = std::time::Instant::now();
+    let b = w.get_block(block_id(H0 + 3)).await.unwrap().into_inner();
+    assert_eq!(b.height, (H0 + 3) as u64);
+    assert!(t.elapsed() > wait, "the peer answers after 300 ms");
+}
+
 /// A wallet that leaves while a single block is being checked for it ends the check: the
 /// request under way is not repeated with other peers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -147,8 +147,9 @@ pub struct Config {
     pub max_checks: usize,
     pub max_checks_per_client: usize,
     /// How many more may wait for a place, and how long, before they are refused with a
-    /// retryable error. The wait is shorter than the shortest deadline seen in a wallet (10 s
-    /// for single calls in Zodl's Android SDK), so that the wallet gets the reason.
+    /// retryable error. This is the wait for a place only, not a deadline for the request. It is
+    /// shorter than the shortest deadline seen in a wallet (10 s for single calls in Zodl's
+    /// Android SDK), so that a wallet refused here gets the reason.
     pub max_checks_waiting: usize,
     pub check_wait: Duration,
     /// Directory for the header, block and witness files (`store`); `None`: keep nothing on

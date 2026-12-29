@@ -9,21 +9,24 @@ PART 0: THIS VERSION (health report, limits on checks), 2026-12-29
 Source, as git object ids (compare with: git ls-tree HEAD)
   zwitness-core    9c4d5575f9a4669e1ecb821a96a9169f268b4a30
   zwitness-p2p     dec7371e9b21ef5d6cb1aad4f7f75c70d914cf1c
-  zwitness-proxy   3f49860565a0e72be85fbd5c92ea9104ef194328
+  zwitness-proxy   d8e35bcf9cb88f3d732ff0c0f5410823f89892bd
   tools            48b4174207b03ac52da54571379d2a23de6143a0
   Cargo.lock       a479c4ecf2f14791c41e531c2294b64105d88c4b
   .github          35d6b92d61fcb8c9d3fa0dc164d6973aeeaad6fd
-Built with 1.97.1, SHA-256 of the program:
+Program built from it with 1.97.1, SHA-256:
+  99359c668cc3900bb8d14cfd15635c403d9c0504d192263d60155c03ca200452
+The runs below used a program built just before the last change, which touched comments and one test:
   999948317446f9c4af76becc5ab1291b002b351d55991fe102c7c8addd70b962
 Same machine and compilers as in part 1. The rules that decide whether data is right did not change:
 zwitness-core, zwitness-p2p and Cargo.lock are those of part 1.
 
 Tests and checks
-- 155 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
+- 156 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
   clippy with -D warnings (1.100.1 and 1.91.0) and doc with -D warnings gave no warnings.
 - The steps of .github/workflows/checks.yml were run on the machine above from a clean clone with
   empty Rust and cargo directories, without network after the download step, and passed. That was
-  before two tests were added and two changed. The workflow has not run on GitHub.
+  before three tests were added and two changed. This is not a run on GitHub: those are shown there,
+  at the commit and the pull request, and are not repeated here.
 - 16 trials in which one rule of the new code was removed or changed on purpose: a test failed in each.
   At first one was missed (turns given in order of arrival) and two ended in a timeout instead of a
   failed test; the tests were extended and those trials repeated.
@@ -40,25 +43,26 @@ Load, with fake peers on the same machine [test], old program 7 runs, new progra
     more threads than before                          994              44 to 47
     a block checked before is then answered           not in 10 s      in 0.01 s
     8 s after all 600 have left                       994 threads      13 to 16 threads
-Slow single runs of the new program happened while other tests ran on the machine.
+The slowest figures of the new program come from one run; the cause was not looked for.
 
 Fresh wallet comparison [test], one run
 The same method as in part 2, with a new data directory and two new wallets, zcash-devtool 952200c3,
 birthday 3,543,405. At height 3,726,077: 182,673 block rows in each wallet, 0 differ; 524, 524 and 523
 common checkpoints, 0 moved; roots at 3,543,696 and 3,726,077 present and equal in all three pools.
 It took longer than the run in part 2: 446 s until near the tip (165 s then) and 332 s for the first
-wallet sync (219 s then); peak memory 2.06 GB. The first number has a known cause, two slow peers for
-the whole header sync (LIMITS.txt, PEERS); tests also ran on the machine at that time. The second was
-not explained by itself: another program was using the network. So old and new were run in turn:
+wallet sync (219 s then). The highest memory use seen was 2.06 GB; that is an observation, not a limit
+the program keeps. The first number has a known cause, two slow peers for
+the whole header sync (LIMITS.txt, PEERS); tests also ran on the machine at that time. The cause of the
+second is not known; another program was using the network then. Old and new were then run in turn:
   one Zkool sync of 36,100 blocks, each on a copy of the same data without stored digests
     before   48.0, 34.0 and 16.7 s
     after    31.4, 23.9 and 23.3 s
-Different peers and times explain more of this than the program does. It shows no slowdown and proves
-no speed-up.
+Peers, server and time of day were not under control, and the runs of one program differ more than the
+two programs do. These numbers do not settle whether the new program is faster, slower or the same.
 
 Another wallet's sync engine [test]
 Zkool's example sync_bench (https://github.com/hhanh00/zkool2, commit 56c26ec3) with its public test
-words, no funds, no window, a new wallet each time. At that commit the example does not choose a
+words, no funds of ours, no window, a new wallet each time. At that commit the example does not choose a
 connection type and cannot reach any server; one line, .set_transport(0), was added to the local copy.
   birthday 3,685,000, through zwitness      synced to 3,726,030, 41,031 blocks, 22.2 s (4.2 s directly)
   birthday 3,544,000, through zwitness      synced to 3,726,130, 182,131 blocks, 14.7 s, nearly all
@@ -67,9 +71,31 @@ connection type and cannot reach any server; one line, .set_transport(0), was ad
   birthday 3,543,405                        failed: Zkool starts at 3,543,001, below the first height
   birthday 3,400,000                        failed with zwitness's message about the first height
   zwitness stopped 2 s into a sync          the wallet reported an error, not a finished sync; a new
-                                            sync after a restart passed
-Only the sync was tried: not the application, not balances, and not whether the same wallet goes on
-after an error.
+                                            wallet after a restart passed
+Only the sync was tried: not the application, and not balances.
+
+The same wallet after an interruption [test], one run
+Zkool's sync engine again, at the same commit, without the application. A second small example, not
+part of Zkool, opens an existing wallet file and makes the same sync call; when that fails it tries
+again every 5 s. It started from the wallet file the stop in the last line above had left behind, at
+height 3,580,019. The file was not deleted, made again or reset; its inode stayed the same throughout.
+The heights come from the wallet file, the ranges from the wallet's own trace.
+  zwitness stopped while blocks were coming  "the block stream failed after height 3639088", then
+                                             "connection refused"; the file stood at 3,639,088
+  zwitness started again                     "zwitness has no verified blocks yet" until it was ready
+  the same wallet process went on            asked for 3,639,089 to 3,684,999, nothing below, and
+                                             reported a finished sync at 3,684,999 (see next lines)
+  next sync                                  asked for 3,685,000 to 3,726,221
+  zwitness stopped a second time             too late to cut the blocks; it cut the transaction details
+  a new wallet process, zwitness restarted   asked for 3,726,222 to 3,726,223; ended at 3,726,223
+So blocks that the file already had were not scanned again. A second wallet with the same words and
+birthday, synced directly without a break to 3,726,223, had equal rows in every table except the list
+of checkpoints, which depends on how many syncs there were.
+Not shown: note commitment trees and witnesses (this account has no shielded notes), an end of the
+wallet process while it writes, and the application's own handling of errors.
+Seen on the way: after a restart with stored data from NU7, zwitness first serves 3,684,999, the last
+block before NU8, while it checks the rest. That took 7.5 to 8.6 s in three starts, in which /health
+said "lagging". A wallet that syncs in that time takes this old height for the tip.
 
 A failed trial
 A restart at the moment of the stop signal ended with "Address already in use". The old process keeps

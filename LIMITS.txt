@@ -3,14 +3,18 @@ KNOWN LIMITS
 RESOURCES
 - Full-block checks, the expensive part of a request, are limited. 32 requests can have one under way,
   16 of them from one connection. Up to 256 more wait for a place, for up to 8 s, and then get the
-  retryable UNAVAILABLE. Pieces of 64 blocks are fetched and compared by at most 8 threads at a time,
+  retryable UNAVAILABLE. The 8 s are only the wait for a place. They do not limit how long the whole
+  request takes: once it has a place, its check has no total time limit. An address query can wait for a
+  place more than once. Pieces of 64 blocks are fetched and compared by at most 8 threads at a time,
   fewer when fewer peers are connected. These numbers are first values, not tuned ones, and there is
   no option for them yet.
-- That limits work, not bytes: the blocks in a piece can be large. In the measured first sync one
-  wallet took the proxy to 1.9 GB of memory; the stored blocks, not the checks, are most of that.
-- Not limited: requests that need no check, connections, and how long a request that has a place
-  waits for its turns. A wallet that opens several connections counts once for each, so two greedy
-  connections can take every place.
+- There is no limit on memory. The limits above are on work, not on bytes, and the blocks in a piece
+  can be large. The highest values seen in two first syncs with one wallet were 1.87 and 2.06 GB.
+  They are observations, not bounds: other runs can need more.
+- Not limited: requests that need no check, connections, the amount of data served, and how long a
+  request that has a place waits for its turns.
+- The limit per connection is not a limit per user, wallet or IP address. A wallet that opens several
+  connections counts once for each, so two greedy connections can take every place.
 - A check ends when its wallet leaves, but only after the request to a peer that is under way.
 
 HEALTH REPORT (--health)
@@ -18,10 +22,18 @@ HEALTH REPORT (--health)
   the network's: peers that all hold back blocks, or follow the same dishonest branch, look healthy
   until ten minutes pass without a new header.
 - It only reports. Old blocks are served as before, whatever the state is, and wallets do not see it.
+- The HTTP status is 200 in every state, also in "error". A monitor that looks at the status alone
+  sees only that the program answers; it has to read "state" in the JSON.
 - The age of the newest header depends on the computer's clock. The other ages do not, but they can
   stand still while the computer sleeps.
 - A wallet request that fails is not an error in the report; it shows sync rounds only. A disk that
   cannot be written to is only in the log.
+
+START
+- With --from nu7 the first height served after a start is 3,684,999, the last block before NU8, while
+  the later blocks are still being checked: for about 8 s in three starts with stored data, and 12 s
+  in a first sync. A wallet that syncs then takes that old height for the tip and can report that it
+  has finished. The next sync goes on from there. /health says "lagging" in that time.
 
 PEERS
 - New peers are looked for once in each sync round, and the first header sync is one round. If it

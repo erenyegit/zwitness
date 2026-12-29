@@ -55,7 +55,9 @@ their requests, peer addresses or the server.
                                          upstream_unavailable, data_rejected, check_unsettled, internal
     checks                               full-block checks: requests under way and waiting, pieces
                                          under way and waiting, requests refused since the start
-The HTTP status is 200 in every state. A state is not a promise: see LIMITS.txt.
+The HTTP status is 200 in every state, also in "error": a monitor has to read "state" in the JSON, not
+the status. No state stops blocks from being served, and "working" does not promise that the tip is
+the network's: see LIMITS.txt.
 
 STOP
 Press Ctrl-C, or send SIGTERM to the process id you started. If a script started it in the
@@ -80,7 +82,7 @@ TESTS
     cargo +1.100.1 clippy --workspace --all-targets --locked -- -D warnings
     cargo +1.91.0 clippy --workspace --all-targets --locked -- -D warnings
     RUSTDOCFLAGS="-D warnings" cargo +1.100.1 doc --workspace --no-deps --locked
-Expected: exit code 0 for each, 155 tests passed and 1 ignored. The ignored one, measure_load, prints
+Expected: exit code 0 for each, 156 tests passed and 1 ignored. The ignored one, measure_load, prints
 what many requests at once cost. The tests need no network: they use recorded
 mainnet blocks and fake peers and servers. Use a separate CARGO_TARGET_DIR for each copy of the
 source you compare.
