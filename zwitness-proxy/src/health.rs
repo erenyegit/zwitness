@@ -1,7 +1,8 @@
 //! What the proxy knows about its own progress, and how old it is.
 //!
 //! This only reports; nothing here changes what is served. While the proxy catches up after a
-//! start, wallets are not told a newest block (`Verified::caught_up`), and this report says so.
+//! start or a rejected block, wallets are not told a newest block (`Verified::caught_up`), and
+//! this report says so.
 //! After that they get the same answers whether the state is `working` or `error`. The HTTP
 //! status is 200 in every state; a monitor has to read `state`.
 //!
@@ -108,8 +109,9 @@ impl State {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     NothingServed,
-    /// Some blocks are checked, but the proxy has not caught up since its start, so wallets are
-    /// not told a newest block (`Verified::caught_up`).
+    /// Some blocks are checked, but the proxy has not caught up since its start or since a block
+    /// that was served failed its full-block check, so wallets are not told a newest block
+    /// (`Verified::caught_up`).
     CatchingUp,
     LastRoundFailed,
     /// No connected peer answered a request for headers in the last `PEER_FRESH`.

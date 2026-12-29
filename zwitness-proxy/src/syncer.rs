@@ -177,16 +177,21 @@ fn display_hex(h: [u8; 32]) -> String {
 /// run. `fetched`: everything from disk and
 /// upstream is stored, up to upstream's tip or the block below the newest header, whichever is
 /// lower. Without that, for example with upstream down, the checked blocks must reach the block
-/// below the newest header.
+/// below the newest header. `served_before`: see [`Verified::served_before`].
 fn caught_up(
     headers_answered: bool,
     fetched: bool,
     stored: Option<u32>,
     checked: Option<u32>,
     header_tip: u32,
+    served_before: Option<u32>,
 ) -> bool {
     let Some(checked) = checked else { return false };
-    headers_answered && (fetched && stored == Some(checked) || checked + 1 >= header_tip)
+    headers_answered
+        && (checked + 1 >= header_tip
+            || fetched
+                && stored == Some(checked)
+                && served_before.is_none_or(|before| checked >= before))
 }
 
 impl Syncer {
@@ -279,10 +284,20 @@ impl Syncer {
         let header_tip = self.chain.as_ref().unwrap().tip_height();
         let mut v = self.shared.v.write().unwrap();
         let (stored, checked) = (v.store_tip(), v.checked_tip);
-        if v.caught_up || !caught_up(self.headers_answered, fetched, stored, checked, header_tip) {
+        if v.caught_up
+            || !caught_up(
+                self.headers_answered,
+                fetched,
+                stored,
+                checked,
+                header_tip,
+                v.served_before,
+            )
+        {
             return;
         }
         v.caught_up = true;
+        v.served_before = None;
         drop(v);
         eprintln!(
             "[sync] caught up: wallets are told {} as the newest block from now on",
@@ -600,7 +615,15 @@ impl Syncer {
                             .get((h - start) as usize)
                             .is_some_and(|b| *b.block == cb) =>
                 {
+                    // A reorg lowers the tip because the chain changed; here only a copy of a
+                    // block was wrong. In one step with the drop, so that no wallet is told the
+                    // lower height as the newest block.
+                    let before = v.checked_tip;
                     v.truncate(h - 1);
+                    if v.checked_tip < before {
+                        v.caught_up = false;
+                        v.served_before = v.served_before.max(before);
+                    }
                     Some(h)
                 }
                 _ => None,
@@ -1495,19 +1518,24 @@ mod tests {
     fn caught_up_needs_answers_of_this_round() {
         let (low, top) = (Some(50), Some(99));
         // everything offered is stored and checked: at the headers, or at a lower upstream tip
-        assert!(caught_up(true, true, top, top, 100));
-        assert!(caught_up(true, true, low, low, 100));
+        assert!(caught_up(true, true, top, top, 100, None));
+        assert!(caught_up(true, true, low, low, 100, None));
+        // after a rejected block: not below the height served before, whatever upstream names,
+        // unless the headers now end there (a reorg to fewer blocks)
+        assert!(!caught_up(true, true, low, low, 100, Some(51)));
+        assert!(caught_up(true, true, low, low, 100, Some(50)));
+        assert!(caught_up(true, true, low, low, 51, Some(80)));
         // upstream did not answer, but the headers show that nothing is missing
-        assert!(caught_up(true, false, top, top, 100));
+        assert!(caught_up(true, false, top, top, 100, None));
         // upstream failed on the way
-        assert!(!caught_up(true, false, low, low, 100));
+        assert!(!caught_up(true, false, low, low, 100, None));
         // blocks above the checked ones are stored and not checked yet
-        assert!(!caught_up(true, true, top, low, 100));
+        assert!(!caught_up(true, true, top, low, 100, None));
         // no peer answered: the header tip may be as old as the last run
-        assert!(!caught_up(false, true, top, top, 100));
-        assert!(!caught_up(false, false, top, top, 100));
+        assert!(!caught_up(false, true, top, top, 100, None));
+        assert!(!caught_up(false, false, top, top, 100, None));
         // nothing checked
-        assert!(!caught_up(true, true, None, None, 100));
-        assert!(!caught_up(true, true, top, None, 100));
+        assert!(!caught_up(true, true, None, None, 100, None));
+        assert!(!caught_up(true, true, top, None, 100, None));
     }
 }

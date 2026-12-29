@@ -242,6 +242,8 @@ struct HeldBack {
     height: AtomicU32,
     /// how often it was asked for
     asked: AtomicUsize,
+    /// how often a `FromNu7` peer was asked for headers
+    headers: AtomicUsize,
     /// whether a `BreaksOff` peer sent the first headers of a sync
     began: AtomicBool,
 }
@@ -333,6 +335,9 @@ fn serve_peer(mut s: std::net::TcpStream, kind: PeerKind, getdata: Arc<AtomicUsi
             "getheaders" if kind == PeerKind::NoHeaders => send(&mut s, "headers", &[0]),
             "getheaders" => {
                 GETHEADERS.fetch_add(1, SeqCst);
+                if let PeerKind::FromNu7(held) = kind {
+                    held.headers.fetch_add(1, SeqCst);
+                }
                 let n = p[4] as usize;
                 let loc: Vec<[u8; 32]> = (0..n)
                     .map(|i| p[5 + 32 * i..37 + 32 * i].try_into().unwrap())
@@ -483,7 +488,8 @@ enum Mode {
     BadSubtreeRoot,
     /// answers nothing (tip, server info, tree state and blocks all fail)
     Down,
-    /// names its tip, but ends every block range at the height the test set in the [`Valve`]
+    /// names its tip, but ends every block range at the height the test set in the [`Valve`],
+    /// and changes one ciphertext byte in the block the test names there
     Limited,
 }
 
@@ -527,6 +533,8 @@ struct Valve {
     cut: AtomicUsize,
     /// UTXO requests so far, in any mode
     utxo_calls: AtomicUsize,
+    /// block to change like `Ciphertext` (0: none)
+    bad: AtomicU32,
 }
 
 impl Default for Valve {
@@ -536,6 +544,7 @@ impl Default for Valve {
             tip: UP_TIP.into(),
             cut: AtomicUsize::new(0),
             utxo_calls: AtomicUsize::new(0),
+            bad: AtomicU32::new(0),
         }
     }
 }
@@ -709,6 +718,7 @@ impl CompactTxStreamer for FakeUp {
                 Mode::Ciphertext(t)
             }
             Mode::CiphertextOnce(_) => Mode::Honest,
+            Mode::Limited => Mode::Ciphertext(self.valve.bad.load(SeqCst)),
             m => m,
         };
         let v: Vec<Result<CompactBlock, Status>> = self
@@ -4346,11 +4356,23 @@ async fn start_before_nu8(
     held: &'static HeldBack,
     data_dir: Option<std::path::PathBuf>,
 ) -> (CompactTxStreamerClient<Channel>, Arc<Shared>) {
+    start_before_nu8_valve(mode, held, data_dir, Arc::default()).await
+}
+
+/// [`start_before_nu8`] with the test's hand on the upstream.
+async fn start_before_nu8_valve(
+    mode: Mode,
+    held: &'static HeldBack,
+    data_dir: Option<std::path::PathBuf>,
+    valve: Arc<Valve>,
+) -> (CompactTxStreamerClient<Channel>, Arc<Shared>) {
     let nodes = std::fs::read(format!("{FIX}/history_{}.bin", NU7_END - 1)).unwrap();
     zwitness_core::history::inside_epoch::allow(NU7_END, &nodes);
     let hs = headers_from(NU7_END);
     let last = zwitness_core::daa::CONTEXT_LEN - 1;
-    let (w, _, shared) = start_peers_with(mode, &[PeerKind::FromNu7(held); 2], 64, data_dir, |c| {
+    let kinds = [PeerKind::FromNu7(held); 2];
+    let clock = Box::new(SystemClock::default());
+    let (w, _, shared) = start_peers_valve(mode, &kinds, 64, data_dir, clock, valve, |c| {
         c.checkpoint = Checkpoint {
             height: NU7_END + last as u32,
             hash: hs[last].hash(),
@@ -4414,6 +4436,76 @@ async fn the_end_of_an_epoch_is_not_given_out_as_the_newest_block() {
     let hash = headers()[(UP_TIP - H0) as usize].hash().to_vec();
     for t in soon(asking).await.unwrap() {
         assert_eq!((t.height, &t.hash), (UP_TIP as u64, &hash));
+    }
+}
+
+/// A block that was served fails its full-block check, and upstream holds back the right copy. The
+/// proxy drops the blocks from there on; the height left (here 3,684,999, the end of the epoch)
+/// must not be given out as the newest block, neither while upstream sends nothing nor when it
+/// names that height as its tip. The headers still lead to the old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejected_block_does_not_lower_the_newest_block() {
+    for named in [UP_TIP, H0 - 1] {
+        let held: &'static HeldBack = Box::leak(Box::default());
+        let valve = Arc::new(Valve {
+            bad: H0.into(),
+            ..Default::default()
+        });
+        let (mut w, shared) =
+            start_before_nu8_valve(Mode::Limited, held, None, valve.clone()).await;
+        wait_tip(&mut w, UP_TIP).await;
+        let done = Arc::new(AtomicBool::new(false));
+        let asking = {
+            let (mut w, done) = (another_wallet(&shared).await, done.clone());
+            tokio::spawn(async move {
+                let mut tips = Vec::new();
+                while !done.load(SeqCst) {
+                    match soon(w.get_latest_block(ChainSpec {})).await {
+                        Ok(b) => tips.push(b.into_inner().height),
+                        Err(e) => assert_eq!(e.code(), Code::Unavailable, "{e}"),
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+                tips
+            })
+        };
+
+        valve.upto.store(H0 - 1, SeqCst);
+        valve.tip.store(named, SeqCst);
+        let e = soon(w.get_block(block_id(H0))).await.unwrap_err();
+        assert_eq!(e.code(), Code::DataLoss, "{e}");
+        wait_state(&shared, "dropped the block and those after it", |v| {
+            v.store_tip() == Some(H0 - 1) && v.checked_tip == Some(H0 - 1)
+        })
+        .await;
+        // whole rounds with nothing new from upstream; each begins with a question for headers
+        let n = held.headers.load(SeqCst);
+        wait_state(&shared, "tried again", |_| {
+            held.headers.load(SeqCst) >= n + 6
+        })
+        .await;
+        let mut wrong = Vec::new();
+        for (name, code) in calls_about_the_tip(&mut w).await {
+            if code != Some(Code::Unavailable) {
+                wrong.push(format!("{name}: {code:?}"));
+            }
+        }
+        if let Ok(b) = w.get_latest_block(ChainSpec {}).await {
+            wrong.push(format!("newest block {}", b.into_inner().height));
+        }
+        assert!(wrong.is_empty(), "upstream names {named}: {wrong:?}");
+        let r = health::report(&shared);
+        assert!(r.reasons.contains(&Reason::CatchingUp), "{r:?}");
+
+        valve.bad.store(0, SeqCst);
+        valve.upto.store(u32::MAX, SeqCst);
+        valve.tip.store(UP_TIP, SeqCst);
+        wait_tip(&mut w, UP_TIP).await;
+        // the right copy is served
+        soon(w.get_block(block_id(H0))).await.unwrap();
+        done.store(true, SeqCst);
+        let tips = soon(asking).await.unwrap();
+        assert!(tips.iter().all(|t| *t == UP_TIP as u64), "{tips:?}");
     }
 }
 

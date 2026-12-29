@@ -21,8 +21,8 @@ HEALTH REPORT (--health)
 - "working" means that no known sign of trouble is present. It does not mean that the header tip is
   the network's: peers that all hold back blocks, or follow the same dishonest branch, look healthy
   until ten minutes pass without a new header.
-- It only reports. Once the proxy has caught up after its start, old blocks are served whatever the
-  state is, and wallets do not see it.
+- It only reports. Once the proxy has caught up, old blocks are served whatever the state is, and
+  wallets do not see it.
 - The HTTP status is 200 in every state, also in "error". A monitor that looks at the status alone
   sees only that the program answers; it has to read "state" in the JSON.
 - The age of the newest header depends on the computer's clock. The other ages do not, but they can
@@ -51,11 +51,14 @@ START
 - If the server cannot be reached at a start, or keeps sending data that fails a check, the calls above
   stay unavailable until that changes, unless the stored blocks already reach the newest header. An
   earlier version gave out the last checked height in that case.
-- After it has caught up, the proxy goes on naming its newest checked block when it falls behind. If
-  an old block then fails its full-block check, that block and all later ones are dropped and fetched
-  again. The height given out goes back to the block before it, and stays there for as long as the
-  server is down or sends bad data. On the way up it can stop at a height in between, such as
-  3,684,999, the end of the NU7 epoch. The protection at the start does not apply then.
+- After it has caught up, the proxy goes on naming its newest checked block when it falls behind.
+- If a block that was served then fails its full-block check, that block and all later ones are dropped
+  and fetched again. Until the height served before is reached again, or the newest header, the calls
+  above are unavailable as after a start. That lasts for as long as the server is down, sends bad data
+  or names an older tip. If the only connected peer lies about a block, it can cause this too.
+- That height is not kept on disk. After a restart only the rules for a start apply, so a server that
+  names an old tip can again make an old height look like the newest one.
+- A reorg is different: the headers changed, and the height given out may go back with them.
 
 PEERS
 - New peers are looked for once in each sync round, and the first header sync is one round. If it

@@ -4,16 +4,17 @@ No outside audit has been done. The author ran everything here, with AI assistan
 There are three versions in this file, the newest first. The parts about the older two are as they
 were written for those versions; only their headings were changed later.
 
-PART 0: THIS VERSION (health report, limits on checks, UTXO requests), 2026-12-29
+PART 0: THIS VERSION (health report, limits on checks, UTXO requests, rejected blocks), 2026-12-29
 
 Source, as git object ids (compare with: git ls-tree HEAD)
   zwitness-core    382d9478bd2fa6e589e23d90e1027eac41520dc6
   zwitness-p2p     0e42f848c01468eb89e346e70b13e86411cca919
-  zwitness-proxy   8b0d230dc681836a34e18dcb38cdfd4f351fe093
+  zwitness-proxy   dffbc3535343da8d34c02f22f9e9f64067106eb8
   tools            48b4174207b03ac52da54571379d2a23de6143a0
   Cargo.lock       866365207882be241bfa0f8da6c4f4f689d0a1cc
   .github          35d6b92d61fcb8c9d3fa0dc164d6973aeeaad6fd
 Each result below names what it was made with if that is an earlier version:
+  9bc3d63   the version before the change to what is said after a rejected block
   0576b86   the version before the change to UTXO requests; its program, built with 1.97.1:
             0f5b9e92914e6620d499a0b430a236e9bb03250bab4c8ff230853340e3cb9113
   9dbbdc1   the first version that names no newest block while it catches up; the runs used a program
@@ -29,11 +30,11 @@ and one that only tests are built with (history::inside_epoch), and zwitness-p2p
 peer had more headers.
 
 Tests and checks
-- 170 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
+- 171 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
   clippy with -D warnings (1.100.1 and 1.91.0) and doc with -D warnings gave no warnings.
 - The steps of .github/workflows/checks.yml were run on the machine above from a clean clone with
   empty Rust and cargo directories, without network after the download step, and passed. That was
-  before seventeen tests were added and six changed. This is not a run on GitHub: those are shown there,
+  before eighteen tests were added and seven changed. This is not a run on GitHub: those are shown there,
   at the commit and the pull request, and are not repeated here.
 - [04803c5, not repeated] 16 trials in which one rule of the health report and of the limits was removed
   or changed on purpose: a test failed in each. At first one was missed (turns given in order of
@@ -52,9 +53,28 @@ test asks with 33 lists of addresses, with both UTXO calls and three kinds of se
 list, a post-quantum output). It fails on the old program for that reason. On the new one each list is
 refused, the server is asked 0 times, and a request with only t1 and t3 addresses is answered as before
 with one question to the server.
-10 trials in which one of the rules was removed or changed: a test failed in each. At first one was
-missed (a post-quantum output in the answer for a t1 or t3 address); the test was extended.
+[9bc3d63, not repeated] 10 trials in which one of the rules was removed or changed: a test failed in
+each. At first one was missed (a post-quantum output in the answer for a t1 or t3 address); the test was
+extended.
 All servers and outputs here are fakes. No real unspent post-quantum output was asked for.
+
+A block that was served and then fails its full-block check [test]
+The proxy has caught up at 3,685,118. Then a wallet asks for block 3,685,000, whose ciphertext the server
+had changed; the full block from a peer shows it, and that block and the later ones are dropped. The
+server now holds the right copy back. It either still names 3,685,118 or names 3,684,999 as its tip.
+In commit 9bc3d63 and before, GetLatestBlock and GetLightdInfo then named 3,684,999 as the newest block,
+although the headers had not changed; GetSubtreeRoots and the UTXO calls answered as if that were so. The
+new test fails there for that reason. Now these calls are unavailable until 3,685,118 is reached again;
+a wallet that asked every 2 ms was told no lower height. The older test that a proxy goes on naming its
+newest block when the headers change passes unchanged.
+Zkool's sync engine (commit 56c26ec3, as described below) asked both programs in that state, block
+3,685,010 being the wrong one, birthday 3,685,000, once each:
+  before     3,685,009 taken as the tip: 10 blocks, the sync ended as finished
+  now        UNAVAILABLE, "still catching up"; the sync ended with an error
+5 trials in which one of the rules was removed or changed: a test failed in each. The new test and the
+five around it ran 24 times, each time on two processor cores: no failure.
+Servers and peers here are fakes on the same machine that send recorded mainnet blocks. How often a real
+server does this is not known.
 
 A start on stored data [test]
 The problem, in commit 04803c5 and the version before it: at a start the proxy checks its stored blocks

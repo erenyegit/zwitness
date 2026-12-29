@@ -611,15 +611,16 @@ fn served_tip_of(v: &crate::state::Verified) -> Result<u32, Status> {
 }
 
 /// The highest served height, for answers that say or imply that nothing newer is known:
-/// `Unavailable` also while the proxy is still catching up after a start. Blocks that are
-/// already checked can be asked for by height meanwhile.
+/// `Unavailable` also while the proxy is still catching up, after a start or after a block that
+/// was served failed its full-block check. Blocks that are already checked can be asked for by
+/// height meanwhile.
 fn newest_of(v: &crate::state::Verified) -> Result<u32, Status> {
     let tip = served_tip_of(v)?;
     if v.caught_up {
         return Ok(tip);
     }
     Err(Status::unavailable(format!(
-        "zwitness is still catching up after its start (verified up to {tip} so far); try again{}",
+        "zwitness is still catching up (verified up to {tip} so far); try again{}",
         last_problem(v)
     )))
 }
