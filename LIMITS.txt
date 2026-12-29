@@ -82,9 +82,9 @@ POST-QUANTUM ADDRESSES (tu1..., ZIP 273 and ZIP 333)
 - A question for the history of such an address is refused with INVALID_ARGUMENT. The light client
   protocol asks for UNIMPLEMENTED here. Zkool v6.42.0, by its source, takes only INVALID_ARGUMENT for
   "not supported" and leaves the address out; another code ends its sync with an error.
-- GetAddressUtxos refuses with UNIMPLEMENTED only if the server names such an output. If it names none,
-  its empty list is passed on without a check. That does not mean that the address is supported, or that
-  it has no unspent outputs.
+- The UTXO calls refuse a request that names such an address with UNIMPLEMENTED, also when it names t1 or
+  t3 addresses as well. This is decided before the server is asked, so nothing is said about whether the
+  address has unspent outputs. An address that is broken or of another network gives INVALID_ARGUMENT.
 - What a wallet shows: PILOT.txt. A payment to such an address was not tried.
 
 ERRORS DURING A REORG
