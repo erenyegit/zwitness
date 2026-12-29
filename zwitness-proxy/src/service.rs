@@ -611,10 +611,14 @@ fn utxo_addresses_supported(addresses: &[String]) -> Result<(), Status> {
 /// Blocks after it do not matter. (An output that a transaction spends is fixed by the id it
 /// names, on any chain.)
 ///
+/// It is looked at with each transaction and once more after upstream has ended its answer, not
+/// in between: a block that is dropped and is back by the next look goes unnoticed. Nothing of
+/// another chain is sent then, because no transaction was looked up while it was gone.
+///
 /// Transactions are sent as they are checked and cannot be taken back. A wallet may keep them
-/// only when the call ended with OK, which says that this block was still served when upstream
-/// had sent its last transaction. A later reorg is not covered, and neither is what upstream
-/// left out.
+/// only when the call ended with OK, which says that this block was served at the last look. What
+/// happens later, also before the wallet has read the answer, is not covered, and neither is
+/// what upstream left out.
 struct RangeEnd {
     height: u32,
     hash: Vec<u8>,

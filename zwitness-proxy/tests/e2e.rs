@@ -3784,6 +3784,36 @@ async fn a_history_ends_in_success_only_on_the_chain_it_began_on() {
     drop(feed);
     check("dropped", rest(&mut s).await, (none(), Code::Unavailable));
 
+    // Gone, and the same blocks are back before anything is looked at again: the answer goes on.
+    // All of it is still on the one chain, before and after; nothing of another one was sent.
+    for (what, by) in [
+        ("gone and back", None),
+        ("replaced and back", Some(&swapped)),
+    ] {
+        for more in [false, true] {
+            replace_blocks(&shared, c.height, &real);
+            let (feed, mut s) = fed_history(&mut w, &valve, &c, hi, false).await;
+            feed.send(mined(&c.real, c.height)).await.unwrap();
+            assert_eq!(soon(s.message()).await.unwrap().unwrap().data, c.real.1);
+            match by {
+                None => shared.v.write().unwrap().truncate(hi - 1),
+                Some(by) => replace_blocks(&shared, c.height, by),
+            }
+            let at_hi = |v: &Verified| v.served(hi).map(|b| b.block.hash.clone());
+            let real_hash = Some(real[(hi - H0) as usize].block.hash.clone());
+            assert_ne!(at_hi(&shared.v.read().unwrap()), real_hash);
+            replace_blocks(&shared, c.height, &real);
+            assert_eq!(at_hi(&shared.v.read().unwrap()), real_hash);
+            let mut want = none();
+            if more {
+                feed.send(mined(&c.real, c.height)).await.unwrap();
+                want.push(c.real.1.clone());
+            }
+            drop(feed);
+            check(what, rest(&mut s).await, (want, Code::Ok));
+        }
+    }
+
     // above the range: replaced, dropped, and only new blocks
     for what in ["replaced above", "dropped above", "new blocks above"] {
         replace_blocks(&shared, hi - 1, &real);

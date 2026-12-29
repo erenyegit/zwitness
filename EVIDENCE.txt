@@ -10,11 +10,12 @@ histories), 2026-12-29
 Source, as git object ids (compare with: git ls-tree HEAD)
   zwitness-core    382d9478bd2fa6e589e23d90e1027eac41520dc6
   zwitness-p2p     0e42f848c01468eb89e346e70b13e86411cca919
-  zwitness-proxy   1410822bd5e2f2dcfa0f43a103710ad135f348a7
+  zwitness-proxy   cf7bec7f0e68f34c15bc0a7feb1ec9fecdd067cd
   tools            48b4174207b03ac52da54571379d2a23de6143a0
   Cargo.lock       866365207882be241bfa0f8da6c4f4f689d0a1cc
   .github          35d6b92d61fcb8c9d3fa0dc164d6973aeeaad6fd
 Each result below names what it was made with if that is an earlier version:
+  3d0c249   this version before a last change to comments, texts and one test
   bf968e4   the version before the change to address histories
   9bc3d63   the version before the change to what is said after a rejected block
   0576b86   the version before the change to UTXO requests; its program, built with 1.97.1:
@@ -95,22 +96,30 @@ has stored, not by a fixed wait; only the silent server runs into a time limit (
   range changed before the first transaction              OK             UNAVAILABLE, none sent
   range changed after the last one, before the end        OK             UNAVAILABLE
   only the last block of the range changed                OK             UNAVAILABLE
-  changed to another branch and back                      OK             UNAVAILABLE
+  changed to another branch and back, the server sends    both, OK       UNAVAILABLE, not the other
+    a transaction of the other one in between
+  last block dropped, or range changed, and the same      OK             OK, complete
+    blocks back before the next check
   range dropped and not filled again                      OK             UNAVAILABLE
   blocks above the range replaced, dropped or added       OK             OK, complete
   server silent                                           UNAVAILABLE    UNAVAILABLE
   wallet leaves after a change                            server call    server call
                                                           ended          ended
+The case with the same blocks back is meant to end with OK: the last block of the range is looked at
+with each transaction and after the end of the server's answer, not in between, and the server sent
+nothing while the blocks were away. No transaction of another chain is in that answer.
 5 trials in which one of the rules was removed or changed: a test failed in each. The two tests ran 20
 times, each time on two processor cores: no failure.
-Zkool's sync engine (commit 56c26ec3) with a new wallet file, once against each program: a payment to its
-address, made up in the same way, is sent, that branch goes away, and the server ends its answer.
+[3d0c249, not repeated] Zkool's sync engine (commit 56c26ec3) with a new wallet file, once against each
+program: a payment to its address, made up in the same way, is sent, that branch goes away, and the
+server ends its answer.
   before     the payment was in the wallet file, and the address counted as read up to 3,685,118. The
              next sync took it out again
   now        the engine had received the payment too, but the sync ended with UNAVAILABLE and the file
              held no transaction
 All four syncs ended with an error, three of them in the later step for shielded notes, because the test
-data has too few full blocks for it. So no complete sync was seen here. Other wallets were not tried.
+data has too few full blocks for it. So no complete sync was seen here. The Zkool app, other wallets
+and a reorg among real peers were not tried.
 
 A start on stored data [test]
 The problem, in commit 04803c5 and the version before it: at a start the proxy checks its stored blocks

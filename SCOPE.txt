@@ -46,9 +46,9 @@ Partly checked:
                         server's word.
   GetTaddressTxids, GetTaddressTransactions
                         each returned transaction is real and concerns the address. When the call
-                        ends with OK, all of them are on one chain, the one served when the server had
-                        sent its last one (LIMITS.txt, ERRORS DURING A REORG). Missing ones cannot be
-                        detected.
+                        ends with OK, all of them are on one chain, the one served at the last check,
+                        after the end of the server's answer (LIMITS.txt, ERRORS DURING A REORG).
+                        Missing ones cannot be detected.
   GetAddressUtxos (+Stream)
                         each output is real and pays the address. It is not proven to be unspent,
                         and missing ones cannot be detected.
