@@ -39,7 +39,8 @@ With --health 127.0.0.1:9068 the proxy answers
 with one line of JSON. Only a loopback address is accepted, and there is no login: every program on
 the computer can read it. It holds heights, ages, counts and fixed words, and nothing about wallets,
 their requests, peer addresses or the server.
-    state      starting   catching up after the start: wallets are not told a newest block yet
+    state      starting   catching up after the start, or after a block that was served failed a check:
+                          wallets are not told a newest block yet
                working    no reason below applies
                lagging    blocks are served but may be old
                error      the last sync round failed; blocks verified before are still served

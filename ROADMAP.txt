@@ -18,7 +18,7 @@ developers can use to check chain data on their own. Order and dates can change.
    Risk        "working" is read as "at the tip of the network", which it does not mean
    Next        decide whether a wallet should be told, and how. Refusing to serve old data is another
                decision: it would stop a wallet that could still show verified, older data. Only
-               the time until the proxy has caught up after a start is settled (LIMITS.txt, START)
+               the time until the proxy has caught up is settled (LIMITS.txt, START)
    Done when   the states match what happened in the trial of PILOT.txt, steps A5 to A7
 
 3. LIMITS ON WORK (first version works: full-block checks)
@@ -49,13 +49,13 @@ developers can use to check chain data on their own. Order and dates can change.
    Done when   real payments and spends pass the check, changed or unrelated ones are refused, t1 and t3
                behave as before, and the warning in the app is gone
 
-6. A HEIGHT THAT GOES BACK AFTER THE START (not started)
-   Today       if a block fails its full-block check after the proxy has caught up, the height given out
-               goes back to the one before it, and can stop at 3,684,999 on the way up (LIMITS.txt, START)
-   Benefit     a wallet is not told an older height as the newest block
-   Risk        a proxy that already works gives no height for a while
-   Done when   a test drops a block inside the earlier epoch after the start, and no height below the
-               earlier one is given out as the newest until the proxy has caught up again
+6. A HEIGHT THAT GOES BACK AFTER THE START (done for a rejected block)
+   Benefit     when a block that was served fails its full-block check, a wallet is not told the height
+               before it as the newest block
+   Guarantee   after such a block no lower height is given out as the newest, unless the headers end
+               there. Not after a restart
+   Risk        a proxy that already worked names no newest block for a while
+   Next        decide whether the height served before should be kept on disk (LIMITS.txt, START)
 
 7. A LIBRARY INTERFACE (later, after 4)
    Benefit     a wallet checks data in its own process, without a second program or a local server

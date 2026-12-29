@@ -66,9 +66,14 @@ pub struct Verified {
     ///
     /// Set by the syncer when a round got to the end of what the peers and upstream offered in
     /// that round (`Syncer::note_caught_up`); that is no proof of the network's tip. It stays
-    /// set when the proxy falls behind later, and is taken back only when no checked block is
-    /// left and the sync starts over.
+    /// set when the proxy falls behind later or the chain changes, and is taken back only when a
+    /// block that was served fails its full-block check (see `served_before`), or when no checked
+    /// block is left and the sync starts over.
     pub caught_up: bool,
+    /// Set when blocks were dropped because one failed its full-block check: the height served
+    /// before. The headers did not change, so there are blocks up to it, and a lower height is
+    /// known to be old, also when upstream then names that as its tip.
+    pub served_before: Option<u32>,
     /// Last problem seen, for logs and `Unavailable` answers.
     pub last_error: Option<String>,
     /// How often the history was restored from a mark after blocks were dropped (a reorg, a
