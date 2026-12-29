@@ -94,6 +94,15 @@ ERRORS DURING A REORG
 - Block, tree state and subtree requests return the retryable UNAVAILABLE. Transaction and address
   queries can still return DATA_LOSS for an honest answer when the chain changes during the request.
   A wallet may treat that as permanent.
+- An address history (GetTaddressTxids, GetTaddressTransactions) ends with UNAVAILABLE when the last
+  block of its range is replaced or dropped before the answer is complete, also when none of the
+  transactions moved. New blocks, and changes above the range, do not end it.
+- The transactions sent until then cannot be taken back. They count only when the call ends with OK. A
+  wallet that uses them earlier, or reads only the first one, can keep a transaction of a chain that is
+  gone. The whole request has to be sent again.
+- OK is about the moment when the server had sent its last transaction. A reorg after that, even before
+  the wallet has read the answer, is not reported by this call: a wallet has to compare block hashes,
+  as with any server.
 - If the only connected peer lies about a full block, good blocks can be dropped and downloaded
   again. They are not replaced by false ones.
 

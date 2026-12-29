@@ -365,12 +365,13 @@ impl ProxyService {
         client: Client,
         raw: &RawTransaction,
         want: Option<[u8; 32]>,
+        on: Option<&RangeEnd>,
     ) -> Result<u64, Status> {
-        match self.check_tx(raw, want, false)? {
+        match self.check_tx(raw, want, on, false)? {
             TxAt::Height(h) => Ok(h),
             TxAt::CheckBlock(c) => {
                 self.full_check(client, vec![c]).await?;
-                match self.check_tx(raw, want, true)? {
+                match self.check_tx(raw, want, on, true)? {
                     TxAt::Height(h) => Ok(h),
                     TxAt::CheckBlock(_) => unreachable!("not asked for after the check"),
                 }
@@ -382,10 +383,15 @@ impl ProxyService {
         &self,
         raw: &RawTransaction,
         want: Option<[u8; 32]>,
+        on: Option<&RangeEnd>,
         block_checked: bool,
     ) -> Result<TxAt, Status> {
         let start = self.start();
         let v = self.shared.v.read().unwrap();
+        // under the lock of the lookup, so that the transaction is looked up on that chain
+        if let Some(end) = on {
+            end.still_there(&v)?;
+        }
         let tip = v.checked_tip;
         let parse_height = |h: u64| -> u32 {
             if h == 0 || h == u64::MAX || h > u32::MAX as u64 {
@@ -597,6 +603,43 @@ fn utxo_addresses_supported(addresses: &[String]) -> Result<(), Status> {
         Some(a) => Err(Status::unimplemented(format!(
             "{a:?} is a post-quantum address; zwitness does not support its UTXOs (pqTransparentSupport = false)"
         ))),
+    }
+}
+
+/// The last block of an address history's range when the request began. Its hash commits to
+/// every block before it, so transactions looked up while it is served are all on one chain.
+/// Blocks after it do not matter. (An output that a transaction spends is fixed by the id it
+/// names, on any chain.)
+///
+/// Transactions are sent as they are checked and cannot be taken back. A wallet may keep them
+/// only when the call ended with OK, which says that this block was still served when upstream
+/// had sent its last transaction. A later reorg is not covered, and neither is what upstream
+/// left out.
+struct RangeEnd {
+    height: u32,
+    hash: Vec<u8>,
+}
+
+impl RangeEnd {
+    fn of(v: &crate::state::Verified, height: u32) -> Result<Self, Status> {
+        let b = v.served(height).ok_or_else(Self::changed)?;
+        Ok(RangeEnd {
+            height,
+            hash: b.block.hash.clone(),
+        })
+    }
+
+    fn still_there(&self, v: &crate::state::Verified) -> Result<(), Status> {
+        match v.served(self.height) {
+            Some(b) if b.block.hash == self.hash => Ok(()),
+            _ => Err(Self::changed()),
+        }
+    }
+
+    /// `Unavailable`, as for a block range that no longer links: the same request can be sent
+    /// again from its beginning.
+    fn changed() -> Status {
+        Status::unavailable("verified blocks changed meanwhile (reorg); try again")
     }
 }
 
@@ -812,7 +855,7 @@ impl CompactTxStreamer for ProxyService {
             }
             r => r?.into_inner(),
         };
-        let height = self.checked_tx(client, &raw, Some(want)).await?;
+        let height = self.checked_tx(client, &raw, Some(want), None).await?;
         Ok(Response::new(RawTransaction {
             data: raw.data,
             height,
@@ -1138,6 +1181,8 @@ impl ProxyService {
                 "{addr:?} is not a mainnet t1/t3 address (the only kind zwitness verifies)"
             ))
         })?;
+        // The answer is about the chain that holds this block now. Taken before upstream is asked.
+        let end = RangeEnd::of(&self.shared.v.read().unwrap(), hi)?;
         let mut stream = if full {
             up!(self.get_taddress_transactions(f))?.into_inner()
         } else {
@@ -1161,9 +1206,13 @@ impl ProxyService {
                     )))
                 });
                 let r = match next {
-                    Ok(None) => return,
+                    // The answer is complete only now: still the same chain?
+                    Ok(None) => match end.still_there(&me.shared.v.read().unwrap()) {
+                        Ok(()) => return,
+                        Err(e) => Err(e),
+                    },
                     Err(e) => Err(e),
-                    Ok(Some(raw)) => match me.checked_tx(client, &raw, None).await {
+                    Ok(Some(raw)) => match me.checked_tx(client, &raw, None, Some(&end)).await {
                         Err(e) => Err(e),
                         Ok(h) if h == 0 || h == u64::MAX || h < lo as u64 || h > hi as u64 => {
                             Err(Status::data_loss(format!(

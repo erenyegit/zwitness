@@ -14,7 +14,7 @@ use incrementalmerkletree::Hashable;
 use incrementalmerkletree::frontier::CommitmentTree;
 use orchard::tree::MerkleHashOrchard;
 use tokio_stream::StreamExt as _;
-use tokio_stream::wrappers::TcpListenerStream;
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::transport::{Channel, Server};
 use tonic::{Code, Request, Response, Status, Streaming};
 use zcash_primitives::merkle_tree::{read_commitment_tree, write_commitment_tree};
@@ -28,7 +28,7 @@ use zwitness_proxy::rpc::compact_tx_streamer_client::CompactTxStreamerClient;
 use zwitness_proxy::rpc::compact_tx_streamer_server::{CompactTxStreamer, CompactTxStreamerServer};
 use zwitness_proxy::rpc::*;
 use zwitness_proxy::service::ProxyService;
-use zwitness_proxy::state::{Shared, Verified};
+use zwitness_proxy::state::{Shared, StoredBlock, Verified};
 use zwitness_proxy::syncer::Syncer;
 use zwitness_proxy::{Config, PeerSource, Start, connect_upstream_with, server_tls};
 
@@ -535,6 +535,14 @@ struct Valve {
     utxo_calls: AtomicUsize,
     /// block to change like `Ciphertext` (0: none)
     bad: AtomicU32,
+    /// sends the next address history as the test says, in any mode
+    feed: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<Result<RawTransaction, Status>>>>,
+    /// address histories asked for with a `feed`
+    fed: AtomicUsize,
+    /// holds the sync round when it asks for the newest block, until the test lets it go
+    pause: AtomicBool,
+    /// rounds held so far
+    paused: AtomicUsize,
 }
 
 impl Default for Valve {
@@ -545,6 +553,10 @@ impl Default for Valve {
             cut: AtomicUsize::new(0),
             utxo_calls: AtomicUsize::new(0),
             bad: AtomicU32::new(0),
+            feed: Default::default(),
+            fed: AtomicUsize::new(0),
+            pause: AtomicBool::new(false),
+            paused: AtomicUsize::new(0),
         }
     }
 }
@@ -679,6 +691,12 @@ impl CompactTxStreamer for FakeUp {
                 hash: headers()[(UP_TIP + 1 - H0) as usize].hash().to_vec(),
             }));
         }
+        if self.valve.pause.load(SeqCst) {
+            self.valve.paused.fetch_add(1, SeqCst);
+            while self.valve.pause.load(SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        }
         if self.mode == Mode::Limited {
             return Ok(Response::new(block_id(self.valve.tip.load(SeqCst))));
         }
@@ -795,15 +813,22 @@ impl CompactTxStreamer for FakeUp {
     type GetTaddressTxidsStream = BoxStream<RawTransaction>;
     async fn get_taddress_txids(
         &self,
-        _: Request<TransparentAddressBlockFilter>,
+        r: Request<TransparentAddressBlockFilter>,
     ) -> Result<Response<Self::GetTaddressTxidsStream>, Status> {
-        nope()
+        if self.valve.feed.lock().unwrap().is_none() {
+            return nope();
+        }
+        self.get_taddress_transactions(r).await
     }
     type GetTaddressTransactionsStream = BoxStream<RawTransaction>;
     async fn get_taddress_transactions(
         &self,
         r: Request<TransparentAddressBlockFilter>,
     ) -> Result<Response<Self::GetTaddressTransactionsStream>, Status> {
+        if let Some(feed) = self.valve.feed.lock().unwrap().take() {
+            self.valve.fed.fetch_add(1, SeqCst);
+            return Ok(Response::new(Box::pin(ReceiverStream::new(feed))));
+        }
         let f = r.into_inner();
         let range = f.range.unwrap();
         let lo = range.start.unwrap().height as u32;
@@ -3296,6 +3321,15 @@ async fn service_without_syncer(
     mode: Mode,
     full: bool,
 ) -> (Arc<ProxyService>, Arc<Shared>, Arc<Hold>) {
+    service_without_syncer_with(mode, Arc::default(), |c| c.full_block_check = full).await
+}
+
+/// [`service_without_syncer`] with the test's hand on the upstream and the configuration.
+async fn service_without_syncer_with(
+    mode: Mode,
+    valve: Arc<Valve>,
+    tweak: impl FnOnce(&mut Config),
+) -> (Arc<ProxyService>, Arc<Shared>, Arc<Hold>) {
     let (mut w, _, from) = start_peers_shared(Mode::Honest, &[PeerKind::Honest], 64, None).await;
     wait_tip(&mut w, UP_TIP).await;
     let hold = Arc::new(Hold {
@@ -3309,12 +3343,12 @@ async fn service_without_syncer(
         tip_hash: headers()[(UP_TIP - H0) as usize].hash(),
         altered: AtomicBool::new(false),
         hold: Some(hold.clone()),
-        valve: Arc::default(),
+        valve,
     };
     let up = format!("http://{}", serve(CompactTxStreamerServer::new(up)).await);
     let mut cfg = Config::mainnet(&up, Start::Nu8);
     cfg.peers = PeerSource::Fixed(vec![]);
-    cfg.full_block_check = full;
+    tweak(&mut cfg);
     let client = connect_upstream_with(&up, std::time::Duration::from_secs(1))
         .await
         .unwrap();
@@ -3488,6 +3522,300 @@ async fn tip_lowered_during_a_range_ends_the_stream() {
     assert!(s.next().await.is_none());
     drop(s);
     wait_released(&shared, before).await;
+}
+
+// ---------------------------------------------------------------- one chain per address history
+
+/// Two transactions that no chain can both hold: a real one of the fixtures, and a copy that
+/// pays one zatoshi less to the same address, so it spends the same outputs under another id.
+/// Nobody signed the copy; the proxy does not check signatures (SCOPE.txt).
+struct Conflict {
+    addr: String,
+    height: u32,
+    real: ([u8; 32], Vec<u8>),
+    other: ([u8; 32], Vec<u8>),
+}
+
+fn conflict() -> Conflict {
+    let txs = raw_txs();
+    let mut ids: Vec<_> = txs.keys().copied().collect();
+    ids.sort();
+    for id in ids {
+        let (raw, height) = &txs[&id];
+        let (ins, outs) = io(&txs, &id);
+        if *height <= H0 + 5 || *height > FULL_TO || ins.iter().all(|(t, _)| *t == [0; 32]) {
+            continue;
+        }
+        for script in outs {
+            let Some(addr) = zwitness_core::taddr::address_of(&script) else {
+                continue;
+            };
+            // in the raw transaction: the value (8 bytes), the length of the script, the script
+            let mut out = vec![script.len() as u8];
+            out.extend_from_slice(&script);
+            let Some(at) = raw.windows(out.len()).position(|w| w == out) else {
+                continue;
+            };
+            let mut other = raw.clone();
+            let value = u64::from_le_bytes(raw[at - 8..at].try_into().unwrap());
+            other[at - 8..at].copy_from_slice(&(value - 1).to_le_bytes());
+            let oid = zwitness_core::txcheck::parse_txid(&other, *height).unwrap();
+            assert_ne!(oid, id);
+            let io = |d: &[u8]| zwitness_core::txcheck::transparent_io(d, *height).unwrap();
+            assert_eq!(io(raw), io(&other));
+            return Conflict {
+                addr,
+                height: *height,
+                real: (id, raw.clone()),
+                other: (oid, other),
+            };
+        }
+    }
+    panic!("fixtures have a spend that pays a standard address");
+}
+
+/// Another branch as the proxy would store it, made up from the real blocks: other hashes from
+/// `from` on, and with `swap` the other one of the two transactions at its height.
+fn other_branch(real: &[StoredBlock], from: u32, swap: Option<&Conflict>) -> Vec<StoredBlock> {
+    let mut out = real.to_vec();
+    for (b, h) in out.iter_mut().zip(H0..) {
+        if h < from {
+            continue;
+        }
+        let block = Arc::make_mut(&mut b.block);
+        block.hash[0] ^= 1;
+        if h > from {
+            block.prev_hash[0] ^= 1;
+        }
+        if let Some(c) = swap
+            && h == c.height
+        {
+            let k = b.txids.iter().position(|t| *t == c.real.0).unwrap();
+            b.txids[k] = c.other.0;
+            block.vtx[k].txid = c.other.0.to_vec();
+        }
+    }
+    out
+}
+
+/// What the syncer leaves behind when it replaced the blocks from `from` on.
+fn replace_blocks(shared: &Shared, from: u32, by: &[StoredBlock]) {
+    let mut v = shared.v.write().unwrap();
+    v.truncate(from - 1);
+    for b in &by[(from - H0) as usize..] {
+        v.push(b.clone());
+    }
+    v.checked_tip = v.store_tip();
+}
+
+fn mined(tx: &([u8; 32], Vec<u8>), h: u32) -> Result<RawTransaction, Status> {
+    Ok(RawTransaction {
+        data: tx.1.clone(),
+        height: h as u64,
+    })
+}
+
+type History = Streaming<RawTransaction>;
+
+/// Asks for the history of `c.addr` up to `hi`, once upstream was asked for it.
+async fn fed_history(
+    w: &mut CompactTxStreamerClient<Channel>,
+    valve: &Valve,
+    c: &Conflict,
+    hi: u32,
+    txids: bool,
+) -> (
+    tokio::sync::mpsc::Sender<Result<RawTransaction, Status>>,
+    History,
+) {
+    let (feed, rx) = tokio::sync::mpsc::channel(8);
+    *valve.feed.lock().unwrap() = Some(rx);
+    let n = valve.fed.load(SeqCst);
+    let f = taddr_filter(&c.addr, H0 + 1, hi);
+    let s = if txids {
+        soon(w.get_taddress_txids(f)).await
+    } else {
+        soon(w.get_taddress_transactions(f)).await
+    };
+    assert_eq!(valve.fed.load(SeqCst), n + 1);
+    (feed, s.unwrap().into_inner())
+}
+
+/// The rest of a history: the transactions, and how the call ended.
+async fn rest(s: &mut History) -> (Vec<Vec<u8>>, Code) {
+    let mut got = Vec::new();
+    loop {
+        match soon(s.message()).await {
+            Ok(Some(t)) => got.push(t.data),
+            Ok(None) => return (got, Code::Ok),
+            Err(e) => return (got, e.code()),
+        }
+    }
+}
+
+/// An address history belongs to one chain. The blocks of its range are replaced after the
+/// first transaction was sent, by the proxy's own sync rounds: it stored a branch the headers do
+/// not name, drops it and fetches the real blocks. The second transaction is in the real
+/// branch and spends the same outputs as the first. The call must not end in success.
+///
+/// The branch that is dropped is made up in memory; the headers of the peers do not change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_history_does_not_join_two_chains() {
+    let c = conflict();
+    for txids in [false, true] {
+        let valve: Arc<Valve> = Arc::default();
+        let clock = Box::new(SystemClock::default());
+        let kinds = [PeerKind::Honest];
+        let (mut w, _, shared) = start_peers_valve(
+            Mode::Limited,
+            &kinds,
+            64,
+            None,
+            clock,
+            valve.clone(),
+            |_| {},
+        )
+        .await;
+        wait_tip(&mut w, UP_TIP).await;
+        // stop the sync between two rounds' looks at the stored blocks
+        valve.pause.store(true, SeqCst);
+        wait_state(&shared, "held a round", |_| valve.paused.load(SeqCst) == 1).await;
+        let real = shared.v.read().unwrap().blocks.clone();
+        replace_blocks(&shared, c.height, &other_branch(&real, c.height, Some(&c)));
+
+        let (feed, mut s) = fed_history(&mut w, &valve, &c, UP_TIP, txids).await;
+        feed.send(mined(&c.other, c.height)).await.unwrap();
+        let first = soon(s.message()).await.unwrap().unwrap();
+        assert_eq!(first.data, c.other.1);
+
+        valve.pause.store(false, SeqCst);
+        let hash = &real[(UP_TIP - H0) as usize].block.hash;
+        wait_state(&shared, "back on the real branch", |v| {
+            v.served(UP_TIP).is_some_and(|b| b.block.hash == *hash)
+        })
+        .await;
+        let _ = feed.send(mined(&c.real, c.height)).await;
+        drop(feed);
+        let (got, end) = rest(&mut s).await;
+        assert_eq!(
+            (got.contains(&c.real.1), end),
+            (false, Code::Unavailable),
+            "two transactions that spend the same outputs in one answer"
+        );
+    }
+}
+
+/// What a change of the stored blocks means for a history that is under way. No syncer runs;
+/// the test puts the blocks there itself, at a moment it chooses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_history_ends_in_success_only_on_the_chain_it_began_on() {
+    let c = conflict();
+    let hi = c.height + 10;
+    let valve: Arc<Valve> = Arc::default();
+    let (svc, shared, _) = service_without_syncer_with(Mode::Honest, valve.clone(), |c| {
+        c.upstream_stall = std::time::Duration::from_secs(1)
+    })
+    .await;
+    let mut w = serve_service(svc).await;
+    let real = shared.v.read().unwrap().blocks.clone();
+    let swapped = other_branch(&real, c.height, Some(&c));
+    let above = other_branch(&real, hi + 1, None);
+    let last_only = other_branch(&real, hi, None);
+    let mut wrong = Vec::new();
+    let mut check = |what: &str, got: (Vec<Vec<u8>>, Code), want: (Vec<Vec<u8>>, Code)| {
+        if got != want {
+            wrong.push(format!(
+                "{what}: {} more and {:?}, not {} and {:?}",
+                got.0.len(),
+                got.1,
+                want.0.len(),
+                want.1
+            ));
+        }
+    };
+    let none = Vec::<Vec<u8>>::new;
+
+    // before the first transaction is sent
+    replace_blocks(&shared, c.height, &swapped);
+    let (feed, mut s) = fed_history(&mut w, &valve, &c, hi, false).await;
+    replace_blocks(&shared, c.height, &real);
+    feed.send(mined(&c.real, c.height)).await.unwrap();
+    drop(feed);
+    check(
+        "before the first",
+        rest(&mut s).await,
+        (none(), Code::Unavailable),
+    );
+
+    // after the last one is sent, before the end; also when no transaction moved
+    for (what, by, from) in [
+        ("before the end", &swapped, c.height),
+        ("before the end, last block only", &last_only, hi),
+    ] {
+        replace_blocks(&shared, c.height, &real);
+        let (feed, mut s) = fed_history(&mut w, &valve, &c, hi, false).await;
+        feed.send(mined(&c.real, c.height)).await.unwrap();
+        assert_eq!(soon(s.message()).await.unwrap().unwrap().data, c.real.1);
+        replace_blocks(&shared, from, by);
+        drop(feed);
+        check(what, rest(&mut s).await, (none(), Code::Unavailable));
+    }
+
+    // to another branch and back: what the other one held must not stay in the answer
+    replace_blocks(&shared, c.height, &real);
+    let (feed, mut s) = fed_history(&mut w, &valve, &c, hi, false).await;
+    feed.send(mined(&c.real, c.height)).await.unwrap();
+    assert_eq!(soon(s.message()).await.unwrap().unwrap().data, c.real.1);
+    replace_blocks(&shared, c.height, &swapped);
+    feed.send(mined(&c.other, c.height)).await.unwrap();
+    let next = soon(s.message()).await;
+    replace_blocks(&shared, c.height, &real);
+    drop(feed);
+    let got = match next {
+        Err(e) => (none(), e.code()),
+        Ok(t) => (vec![t.unwrap().data], rest(&mut s).await.1),
+    };
+    check("there and back", got, (none(), Code::Unavailable));
+
+    // the range is gone and not filled again yet
+    replace_blocks(&shared, c.height, &real);
+    let (feed, mut s) = fed_history(&mut w, &valve, &c, hi, false).await;
+    shared.v.write().unwrap().truncate(hi - 1);
+    drop(feed);
+    check("dropped", rest(&mut s).await, (none(), Code::Unavailable));
+
+    // above the range: replaced, dropped, and only new blocks
+    for what in ["replaced above", "dropped above", "new blocks above"] {
+        replace_blocks(&shared, hi - 1, &real);
+        if what == "new blocks above" {
+            shared.v.write().unwrap().truncate(hi);
+        }
+        let (feed, mut s) = fed_history(&mut w, &valve, &c, hi, false).await;
+        match what {
+            "replaced above" => replace_blocks(&shared, hi + 1, &above),
+            "dropped above" => shared.v.write().unwrap().truncate(hi),
+            _ => replace_blocks(&shared, hi + 1, &real),
+        }
+        feed.send(mined(&c.real, c.height)).await.unwrap();
+        drop(feed);
+        check(what, rest(&mut s).await, (vec![c.real.1.clone()], Code::Ok));
+    }
+
+    // an upstream that falls silent does not end in success either
+    replace_blocks(&shared, c.height, &real);
+    let (feed, mut s) = fed_history(&mut w, &valve, &c, hi, false).await;
+    feed.send(mined(&c.real, c.height)).await.unwrap();
+    let got = rest(&mut s).await;
+    check("silent", got, (vec![c.real.1.clone()], Code::Unavailable));
+    drop(feed);
+
+    // a wallet that leaves ends the upstream call, also after a change
+    let (feed, s) = fed_history(&mut w, &valve, &c, hi, false).await;
+    replace_blocks(&shared, c.height, &swapped);
+    drop(s);
+    soon(feed.closed()).await;
+
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 // ---------------------------------------------------------------- load
