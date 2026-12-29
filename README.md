@@ -52,10 +52,11 @@ SCOPE.txt also describes each check and lists which wallet requests are supporte
   a full node.
 - Developers who work on wallets or lightwalletd, or study how the two interact.
 
-The only wallet tested so far is `zcash-devtool`, a command-line wallet. The sync engine
-of Zkool has also been run through zwitness, but not the Zkool app. Another wallet
-must at least let you choose the server address, but that alone does not make it
-compatible: zwitness does not support every lightwalletd call.
+Two wallets have been tried so far: `zcash-devtool`, a command-line wallet, and once the
+Linux app of Zkool v6.42.0, with an empty wallet. Zkool synced and recovered when zwitness
+was stopped, but its post-quantum addresses do not work through zwitness:
+[PILOT.txt](PILOT.txt). Another wallet must at least let you choose the server address, but
+that alone does not make it compatible: zwitness does not support every lightwalletd call.
 
 ## Quick start
 
@@ -152,7 +153,7 @@ An arrow means "depends on". `tools/` holds scripts that compare two test wallet
 | [LIMITS.txt](LIMITS.txt) | known limits and what has not been tested |
 | [EVIDENCE.txt](EVIDENCE.txt) | test results and measurements |
 | [ROADMAP.txt](ROADMAP.txt) | what is planned, and what is not |
-| [PILOT.txt](PILOT.txt) | plan for a trial with a real wallet |
+| [PILOT.txt](PILOT.txt) | first trial with a wallet app, and the steps still open |
 | [PRIOR-WORK.txt](PRIOR-WORK.txt) | related projects and how this one differs |
 | [THIRD-PARTY.txt](THIRD-PARTY.txt) | third-party material and test data |
 | [MANIFEST.sha256](MANIFEST.sha256) | SHA-256 of every other file |

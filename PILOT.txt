@@ -1,49 +1,116 @@
-PLAN FOR A TRIAL WITH A REAL WALLET
+A REAL WALLET: FIRST TRIAL AND WHAT IS LEFT
 
-This is a plan. Parts of A2, A3 and A10 and step A5 have been run, but only with the sync engine and not
-with the application (EVIDENCE.txt, part 0). No step counts as passed until the application has done
-it.
+The desktop app Zkool was run through zwitness on 2026-12-29, without funds. This file says what was
+seen, how to repeat it and which steps are still open. One app, one version, one machine and an empty
+wallet do not show that Zkool, or any wallet, works with zwitness in general.
 
-WHY ZKOOL ON A DESKTOP FIRST
-Read in the source of https://github.com/hhanh00/zkool2, commit 56c26ec3 (2026-12-28):
-- The server is a setting, and http:// is accepted, so no certificate is needed on 127.0.0.1.
-- It uses nine calls. zwitness answers all of them except GetMempoolStream, and that one runs apart
-  from the sync: when it fails it is tried again after a few seconds.
-- It supports NU8, and runs on Linux, where zwitness has been tested.
-- Its own example sync_bench runs the same sync engine without a window, so that part can be
-  repeated by a script.
-A phone comes later: it needs zwitness reachable from another device, so TLS with a certificate the
-phone trusts, and a computer that stays on.
+FIRST TRIAL
 
-SET-UP
-1. zwitness from a fixed commit, with --data-dir and --health 127.0.0.1:9068. Write down the commit,
-   the program's SHA-256, the wallet's version and the server.
-2. A second wallet directory synced directly with the same server, for comparison.
-3. Keys: a new wallet made for the trial. Its words are not written into logs, screenshots, this
-   repository or a bug report.
+zwitness    commit cd25ba5, SHA-256 of the program
+            0f5b9e92914e6620d499a0b430a236e9bb03250bab4c8ff230853340e3cb9113, with stored data from NU7
+Zkool       v6.42.0 (tag at commit 7cb233f6), the project's own AppImage for Linux, not changed. SHA-256
+            fb2fa8997e8f46aa9a64d6ef30a173d9a08cc84df788117f9e0647caf819341b
+System      Ubuntu 24.04, x86_64. The app ran on a hidden screen (Xvfb) without a window manager, clicks
+            came from xdotool.
+Wallet      new words made for the trial, birthday 3,580,000 (before NU8), connection type "Direct".
+            The server in the app's settings was zwitness, at an http:// address of the same machine.
+Slow link   On one machine the app has all 148,000 blocks within two seconds, too fast to stop
+            zwitness in the middle. In the runs marked [slow] a small relay stood between the two. It passes
+            the bytes on unchanged, at no more than 3 MB/s towards the app.
+Recorded    the heights in the wallet file and the health report five times a second, pictures of the
+            window about once a second, the logs of both programs. They are not published.
 
-A. WITHOUT FUNDS
-Step                                    Passes if
-A1 Create a new wallet                  created; its birthday is within the verified range
-A2 Restore with birthday 3,685,000      synced to the served height; same height as directly. Not
-   and with 3,544,000                   3,543,405: Zkool rounds down to a multiple of 1,000, which
-                                        is below the first height zwitness can check
-A3 Restore with an earlier birthday     clear error, no endless retry, no wrong "synced"
-A4 Leave it open for an hour            follows new blocks; requests for the mempool fail without
-                                        stopping the sync; the log does not grow without bound
-A5 Stop zwitness during a sync,         sync goes on from where it was; no rescan from the start; no
-   start it again                       "synced" at an old height while zwitness is catching up
-A6 Stop the server's connection         wallet shows the old height; /health says error or lagging
-   (firewall rule for zwitness only)    within a round; recovers alone
-A7 Point zwitness at one peer that      /health says no_usable_peer within five minutes; blocks
-   stops answering                      verified before are still served
-A8 A reorg                              the wallet rewinds and goes on. Cannot be ordered on mainnet:
-                                        watch for one, or use the recorded blocks of the tests
-A9 Every error zwitness can return      what the wallet shows and whether it tries again: UNAVAILABLE,
-                                        DATA_LOSS, FAILED_PRECONDITION, OUT_OF_RANGE, UNIMPLEMENTED
-A10 16 and 40 requests at once          no request lost without an error; memory and threads noted
+What was expected and what was seen. "By itself" means that nobody touched the app. Times are from the
+moment when the health report said "working".
 
-B. WITH FUNDS: ONLY AFTER THE OWNER OF THE FUNDS AGREES TO EACH TRANSACTION
+  first sync, automatic            expected: gets to the served height
+                                   seen: began by itself, 3,580,000 to 3,728,221 in 17 s
+  app and zwitness opened at the   expected: 3,684,999 does not look like the end; the same wallet file
+  same time, same wallet [slow]    goes on by itself
+                                   seen: no height ("N/A") while zwitness was catching up; went on by
+                                   itself after 7 s, from 3,638,502, until the stop at 3,699,404 below
+  zwitness stopped during an       expected: the height does not go back, no finished sync is shown
+  automatic sync, started 15 s     seen: stayed at 3,580,000 in one run and 3,699,404 in another
+  later (second run [slow])        [slow]; went on by itself after 24 s and 2 s, to 3,728,234 and 3,728,249.
+                                   By the app's source it waits for a new block before it tries again
+  zwitness stopped during a        expected: the reason and a countdown are shown, the app's own next try
+  sync started by hand,            gets through
+  started 15 s later [slow]        seen: see below; it did
+
+The sync started by hand, in seconds after the stop. The time to watch, 360 s, was fixed before the run
+from the rule in the app's source: the wait before retry n is 30 s plus a random part below 2^n s, ten
+retries at most. After the click that started the sync nothing was sent to the app.
+     0   the stream of blocks breaks off at 3,583,645, with 3,728,312 asked for. The page shows this reason,
+         "Next attempt in 29 s (1 of 10)" and a button "Retry now"
+    15   zwitness is started again
+    31   retry 1, refused: "zwitness has no verified blocks yet"
+    63   retry 2, refused with the same words
+   100   retry 3, refused: "still catching up after its start (verified up to 3684999 so far)"
+   115   zwitness reports "working"
+   131   retry 4 gets through and goes on from 3,583,645
+   195   "Synchronization Completed" at 3,728,315; an automatic sync adds the three newest blocks
+   360   end of the watch, no further error of a sync
+In an earlier run the app's first two retries were refused too, and the button was pressed before the
+third was due. That sync went on from 3,583,640. So both ways have been seen, each once.
+
+Not counted: two runs in which zwitness was stopped after the app already had every block. The sync
+finished without it, so nothing had been interrupted. The relay was added after that.
+
+Compared with a direct connection: a second wallet file with the same words and birthday, synced by the
+same app directly with https://zec.rocks. This was done before the 360 s run above, which began again
+from the birthday, and not repeated after it. At height 3,728,268 the tables with accounts, keys,
+addresses and heights had equal rows. Different were the settings and the list of block headers that
+each sync leaves behind; the four headers that both had were equal. The wallet is empty, so this says
+nothing about balances, notes or history.
+
+Problems seen
+- Post-quantum addresses (tu1...) do not work through zwitness. The app gave this account one
+  without being asked. zwitness refuses the question for its history, the app leaves the address out and
+  finishes the sync, and its Receive page says "This server can't see payments to this address". The
+  direct wallet got an answer. No such payment was made. It follows from the above, but was not tried,
+  that one would not show up in the app. LIMITS.txt, POST-QUANTUM ADDRESSES, has the details.
+- Transactions that wait in the mempool are not shown: GetMempoolStream is not supported. The app asks
+  again about every 5 s and writes errors into its log. The sync is not affected.
+- The app itself: when an automatic sync waits for the server, the account page shows the balance, here
+  0, and no hint that the wallet is behind. The list of accounts shows the height, in red.
+- By the app's source an interrupted automatic sync shows a short notice when the app is in front. It
+  was in none of the pictures. The hidden screen may be the reason; that was not found out.
+
+TO REPEAT IT
+1. ./zwitness --data-dir DIR --health 127.0.0.1:9068, with data stored before. Wait for "working".
+2. Start the AppImage with a new, empty HOME. On a computer without a screen: Xvfb :77 -screen 0
+   1300x900x24, then DISPLAY=:77 and LIBGL_ALWAYS_SOFTWARE=1 for the app.
+3. Choose "Direct". Settings, Light Node Server: http://127.0.0.1:9067, or the relay's address.
+4. Restore new words, made for this only, with birthday 3580000. No pictures while they are on screen.
+5. Heights: open zkool.db read-only and run  select pool, height from sync_heights
+6. To cut a sync: Edit Account, reset to the birthday, start a sync, stop zwitness with SIGTERM when the
+   height has moved. The run counts only if the app's log has "the block stream failed after height" or
+   "Auto sync interrupted". Start zwitness again after 15 s with the same data directory.
+7. Do not touch the app until it is done or the time fixed before is over.
+
+STEPS WITHOUT FUNDS
+Step                                    State
+A1 Create a new wallet in the app       open: the account was restored from words made outside it
+A2 Restore with a birthday in the       done with 3,580,000. With 3,685,000 and 3,544,000 only the sync
+   verified range                       engine was run (EVIDENCE.txt)
+A3 Restore with an earlier birthday     open; passes with a clear error, no endless retry and no
+                                        wrong "synced". The engine alone gives a clear error
+A4 Leave it open for an hour            open; passes if it follows new blocks and the log does not grow
+                                        without bound
+A5 Stop zwitness during a sync,         done, see above
+   start it again
+A6 Stop the server's connection         open; passes if the wallet shows the old height, /health says
+   (firewall rule for zwitness only)    error or lagging within a round, and both recover alone
+A7 Point zwitness at one peer that      open; passes if /health says no_usable_peer within five minutes
+   stops answering                      and blocks verified before are still served
+A8 A reorg                              open. Cannot be ordered on mainnet: watch for one, or use the
+                                        recorded blocks of the tests
+A9 Every error zwitness can return      UNAVAILABLE: shown with its text and tried again. INVALID_ARGUMENT
+                                        for a tu1 address: left out. UNIMPLEMENTED for the mempool: asked
+                                        again. Open: DATA_LOSS, FAILED_PRECONDITION, OUT_OF_RANGE
+A10 16 and 40 requests at once          open with the app; six wallets with the engine alone
+
+STEPS WITH FUNDS: ONLY AFTER THE OWNER OF THE FUNDS AGREES TO EACH TRANSACTION. All open.
 B1 Receive a small shielded amount      seen after the next block, in both wallets
 B2 Receive a transparent amount         the same; shielding it works
 B3 Balance and history                  equal in both wallets at the same height
@@ -51,10 +118,11 @@ B4 Send                                 accepted and mined; both wallets agree a
 B5 Restore from the words               same balance and history
 
 THE TRIAL SUCCEEDS if every step of A passes, both wallets agree at the same height, and no step
-needs a change in the wallet.
+needs a change in the wallet. That is not reached yet: most steps of A are open.
 IT FAILS if one of these happens: the wallets differ; the wallet shows "synced" with data zwitness
 refused; an error of zwitness that is temporary is final for the wallet; the wallet needs a call
-zwitness does not support in order to sync, receive or send.
+zwitness does not support in order to sync, receive or send. The last one applies to receiving at a
+post-quantum address.
 
 NOT COVERED
-Testnet and regtest: zwitness knows mainnet only. Other wallets, other systems and long-term use.
+Testnet and regtest: zwitness knows mainnet only. Other wallets, other systems, phones and long-term use.

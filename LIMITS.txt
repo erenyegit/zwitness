@@ -76,6 +76,17 @@ FORKS
 - A partly downloaded branch is kept for the next round, but is lost when that peer disconnects.
 - Peers that keep offering weaker branches are not penalised.
 
+POST-QUANTUM ADDRESSES (tu1..., ZIP 273 and ZIP 333)
+- They are not supported, and GetLightdInfo says so (pqTransparentSupport and pqCompactSupport are
+  false). In compact blocks their inputs and outputs are removed.
+- A question for the history of such an address is refused with INVALID_ARGUMENT. The light client
+  protocol asks for UNIMPLEMENTED here. Zkool v6.42.0, by its source, takes only INVALID_ARGUMENT for
+  "not supported" and leaves the address out; another code ends its sync with an error.
+- GetAddressUtxos refuses with UNIMPLEMENTED only if the server names such an output. If it names none,
+  its empty list is passed on without a check. That does not mean that the address is supported, or that
+  it has no unspent outputs.
+- What a wallet shows: PILOT.txt. A payment to such an address was not tried.
+
 ERRORS DURING A REORG
 - Block, tree state and subtree requests return the retryable UNAVAILABLE. Transaction and address
   queries can still return DATA_LOSS for an honest answer when the chain changes during the request.
@@ -92,8 +103,8 @@ tests inject sync errors but do not call the real sync.
 
 NOT MEASURED OR TRIED
 - Cold disk cache, small machines, and many real wallets at once.
-- Mobile and desktop wallet apps, and how they react to the unsupported calls and error codes. Only
-  the sync engine of one of them, Zkool, has been run.
+- Wallet apps, apart from one: Zkool v6.42.0 on Linux, in one trial with an empty wallet (PILOT.txt).
+  Phones, other apps, and how they react to most of the error codes.
 - Receiving, spending and balances with a funded wallet.
 - Systems other than Linux x86_64.
 - Review by anyone outside the project. It was developed with AI assistance, and all tests and code

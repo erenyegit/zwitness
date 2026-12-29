@@ -152,6 +152,13 @@ Seen on the way: after a restart with stored data from NU7, that program first g
 last block before NU8, while it checked the rest. That took 7.5 to 8.6 s in three starts. This is the
 problem described in "A start on stored data", and no longer happens.
 
+The Zkool application [real wallet, no funds]
+The program at the top of this part, with stored data from NU7 and Zkool v6.42.0, not changed, on a hidden
+screen. Syncs that the app had started went on by themselves after zwitness was stopped and started
+again (two runs, and one with the app closed as well). A sync started by hand went on with the app's
+fourth retry, 131 s after the stop, without a click. Before that last run the file had the same accounts,
+keys, addresses and heights as one synced directly. What was seen, what was not counted and how to repeat it: PILOT.txt.
+
 A failed trial
 A restart at the moment of the stop signal ended with "Address already in use". The old process keeps
 its addresses until it has gone (0.14 to 0.25 s in four trials). See STOP in USAGE.txt.

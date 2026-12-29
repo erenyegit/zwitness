@@ -55,8 +55,10 @@ Partly checked:
 Passed on unchecked:
   SendTransaction       the server can refuse or drop a transaction.
 Not supported (UNIMPLEMENTED):
-  GetTaddressBalance (+Stream), GetMempoolTx, GetMempoolStream, GetStandardFee, Ping, and
-  post-quantum transparent data
+  GetTaddressBalance (+Stream), GetMempoolTx, GetMempoolStream, GetStandardFee, Ping, and compact
+  blocks with post-quantum transparent data
+Post-quantum addresses (tu1...) are not supported either, but not every call says so with that code:
+LIMITS.txt, POST-QUANTUM ADDRESSES.
 
 WHAT IT DOES NOT PROVIDE
 - Completeness. The server can leave out transactions of an address or stop sending new blocks. A

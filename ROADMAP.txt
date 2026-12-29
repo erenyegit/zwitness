@@ -30,14 +30,33 @@ developers can use to check chain data on their own. Order and dates can change.
    Next        a limit on bytes in memory; options for the numbers, once a trial shows what is needed
    Done when   the peak memory of a first sync has a bound that is written down and tested
 
-4. A TRIAL WITH ONE REAL WALLET (next)
+4. A TRIAL WITH ONE REAL WALLET (first part done: Zkool, without funds)
    Benefit     shows whether an unchanged wallet can use the proxy at all
    Needs       1 to 3; the owner's agreement for every step with funds
    Guarantee   none changes
    Risk        a wallet treats a temporary error as final, or shows old data as current
+   Next        the open steps of PILOT.txt. It showed that 5 is needed for this wallet
    Done when   PILOT.txt passes, or its failures are written down with their causes
 
-5. A LIBRARY INTERFACE (later, after 4)
+5. POST-QUANTUM ADDRESSES (not started; a change of its own, on top of the version that has 1 to 3)
+   Benefit     the history of a tu1 address, which Zkool shows by default, can be asked for
+   Guarantee   the same as for t1 and t3: each transaction returned is real and concerns the address.
+               Missing ones still cannot be detected, and an empty answer proves nothing
+   Risk        an error code that ends a wallet's sync (LIMITS.txt, POST-QUANTUM ADDRESSES)
+   First step  GetTaddressTxids and GetTaddressTransactions only. The UTXO calls refuse such an address
+               before they ask the server
+   Done when   real payments and spends pass the check, changed or unrelated ones are refused, t1 and t3
+               behave as before, and the warning in the app is gone
+
+6. A HEIGHT THAT GOES BACK AFTER THE START (not started)
+   Today       if a block fails its full-block check after the proxy has caught up, the height given out
+               goes back to the one before it, and can stop at 3,684,999 on the way up (LIMITS.txt, START)
+   Benefit     a wallet is not told an older height as the newest block
+   Risk        a proxy that already works gives no height for a while
+   Done when   a test drops a block inside the earlier epoch after the start, and no height below the
+               earlier one is given out as the newest until the proxy has caught up again
+
+7. A LIBRARY INTERFACE (later, after 4)
    Benefit     a wallet checks data in its own process, without a second program or a local server
    Needs       what 4 shows about errors and restarts; a decision about who downloads
    Guarantee   must stay the same as the proxy's; the caller must not be able to skip a check without
@@ -49,7 +68,7 @@ developers can use to check chain data on their own. Order and dates can change.
    Done when   the proxy uses only that interface, all tests pass unchanged, and a small example feeds
                verified blocks to zcash_client_backend's scan_cached_blocks
 
-6. CHEAPER VERIFICATION (research only)
+8. CHEAPER VERIFICATION (research only)
    Today most of the traffic is full blocks from peers: in the measured first sync 3.93 GB passed the
    network during the wallet's sync, for about 179,000 blocks.
    a. Unchanged lightwalletd. A compact block does not carry what is needed to rebuild a transaction
