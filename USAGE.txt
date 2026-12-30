@@ -72,8 +72,8 @@ to 0.3 s in four trials), and a start in that moment ends with an error.
 
 DATA DIRECTORY
 Three files: headers, compact blocks, and digest data for full-block checks. At height 3,722,228
-from NU7 they took 534 MB (266 + 210 + 57). That is about 3 KB per block, or roughly 10 MB a day at
-25 s per block (calculated). Everything read back is checked again.
+from NU7 they took 534 MB (266 + 210 + 57), and two days later 555 MB (277 + 217 + 61). That is about
+3 KB per block, or roughly 10 MB a day at 25 s per block (calculated). Everything read back is checked again.
 Without --data-dir nothing is stored and every start downloads everything again. The directory holds
 public chain data and the range your wallet asked for, but no wallet keys.
 Each file begins with a format mark such as "vlc-headers-v1". It comes from the project's earlier
