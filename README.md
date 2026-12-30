@@ -150,6 +150,10 @@ restarts each, the median went from 63 s to 43 s, and zwitness kept 39 MB more m
 (29 MB more at the peak). This was not measured on mainnet, and the first start did not get
 measurably faster.
 
+After that, the memory zwitness keeps once it is ready went down from 1,645 to 1,225 MB in the
+same kind of restart, five each, without a longer median time. Blocks are now kept in their
+compact encoded form. This was not measured on mainnet either.
+
 [EVIDENCE.txt](EVIDENCE.txt) has all runs, how they were made and the test results.
 
 ## Layout
