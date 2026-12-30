@@ -428,6 +428,8 @@ fn full_check_heights(
         started: Vec<Option<Instant>>,
         /// peers that failed each piece
         failed_by: Vec<Vec<SocketAddr>>,
+        /// blocks of each piece not done yet that arrived and match their headers, by hash
+        arrived: Vec<HashMap<[u8; 32], Arc<FullBlock>>>,
         /// blocks and bytes fetched, per peer
         fetched: HashMap<SocketAddr, (usize, usize)>,
     }
@@ -436,6 +438,7 @@ fn full_check_heights(
         running: vec![0; n_pieces],
         started: vec![None; n_pieces],
         failed_by: vec![Vec::new(); n_pieces],
+        arrived: vec![HashMap::new(); n_pieces],
         fetched: HashMap::new(),
         attempts: vec![0; n_pieces],
         done: vec![false; n_pieces],
@@ -457,6 +460,13 @@ fn full_check_heights(
         }
         if w.frontier != before {
             progress((w.frontier * piece).min(total) as u32);
+        }
+    };
+    let finish = |w: &mut Work, i: usize| {
+        if !w.done[i] {
+            w.done[i] = true;
+            w.arrived[i] = HashMap::new();
+            advance(w);
         }
     };
     advance(&mut w);
@@ -500,16 +510,17 @@ fn full_check_heights(
 
     let worker = || {
         loop {
-            let i = {
+            let (i, second, avoid) = {
                 let mut w = work.lock().unwrap();
                 if w.err.is_some() || cancel.load(Ordering::Relaxed) {
                     return;
                 }
                 let i = match w.queue.pop_front() {
                     Some(i) => i,
-                    // Nothing left to hand out: fetch the oldest piece still in progress from
-                    // this peer as well (one extra copy), so a slow peer does not hold up the
-                    // end of the range; the first copy that arrives is used.
+                    // Nothing left to hand out: help with the oldest piece still in progress, so
+                    // a slow peer does not hold up the end of the range. The second peer begins
+                    // at the other end, and neither is asked for a block that has arrived from
+                    // the other one: only what both were already asked for comes twice.
                     None => match (0..n_pieces)
                         .filter(|&k| !w.done[k] && w.running[k] == 1)
                         .min_by_key(|&k| w.started[k])
@@ -520,9 +531,8 @@ fn full_check_heights(
                 };
                 w.running[i] += 1;
                 w.started[i].get_or_insert_with(Instant::now);
-                (i, w.failed_by[i].clone())
+                (i, w.running[i] == 2, w.failed_by[i].clone())
             };
-            let (i, avoid) = i;
             // Blocks another check is fetching are left to it: wait for its result, and fetch
             // them here only if it gives them up.
             let (todo, claims) = loop {
@@ -548,10 +558,7 @@ fn full_check_heights(
                 // every block was checked meanwhile
                 let mut w = work.lock().unwrap();
                 w.running[i] -= 1;
-                if !w.done[i] {
-                    w.done[i] = true;
-                    advance(&mut w);
-                }
+                finish(&mut w, i);
                 continue;
             }
             // Taken after the claims, and nothing below waits for another check: a check that
@@ -581,40 +588,60 @@ fn full_check_heights(
                 // every peer we have failed this piece: try them again
                 .or_else(|| shared.peers.take(Duration::from_secs(5)));
             let addr = peer.as_ref().map(|p| p.addr);
+            let at: HashMap<[u8; 32], u32> = todo
+                .iter()
+                .map(|(h, _)| (chain.get(*h).unwrap().hash(), *h))
+                .collect();
+            let wanted = |hash: &[u8; 32]| {
+                let w = work.lock().unwrap();
+                let ends = w.err.is_some() || w.done[i] || cancel.load(Ordering::Relaxed);
+                !ends && !w.arrived[i].contains_key(hash)
+            };
             let fetched = match peer {
                 None => Err(String::from("no P2P peer available")),
                 Some(mut p) => {
-                    let hashes: Vec<[u8; 32]> = todo
+                    let mut hashes: Vec<[u8; 32]> = todo
                         .iter()
                         .map(|(h, _)| chain.get(*h).unwrap().hash())
                         .collect();
+                    if second {
+                        hashes.reverse();
+                    }
+                    let (mut blocks, mut bytes) = (0, 0);
                     // A block that does not parse or does not match its verified header (txid
-                    // merkle root) is the peer's fault, not upstream's: the piece goes to
-                    // another peer.
-                    let full = p
-                        .fetch_blocks(&hashes, PIPELINE_DEPTH)
-                        .map_err(|e| e.to_string())
-                        .and_then(|raws| {
-                            let bytes: usize = raws.iter().map(Vec::len).sum();
-                            let fbs = todo
-                                .iter()
-                                .zip(&raws)
-                                .map(|((h, _), raw)| {
-                                    parse_full_block(raw, *h)
-                                        .and_then(|fb| {
-                                            fb.verify_against(chain.get(*h).unwrap()).map(|_| fb)
-                                        })
-                                        .map_err(|e| format!("full block {h}: {e}"))
-                                })
-                                .collect::<Result<Vec<FullBlock>, String>>()?;
-                            Ok((fbs, bytes))
-                        });
-                    match full {
-                        Ok(r) => {
+                    // merkle root) is the peer's fault, not upstream's: the rest of the piece
+                    // goes to another peer.
+                    let mut bad = None;
+                    let put = |hash: [u8; 32], raw: Vec<u8>| {
+                        blocks += 1;
+                        bytes += raw.len();
+                        if !wanted(&hash) {
+                            return Ok(()); // the other peer was faster
+                        }
+                        let h = at[&hash];
+                        let fb = parse_full_block(&raw, h)
+                            .and_then(|fb| fb.verify_against(chain.get(h).unwrap()).map(|_| fb))
+                            .inspect_err(|e| bad = Some(format!("full block {h}: {e}")))?;
+                        let mut w = work.lock().unwrap();
+                        if !w.done[i] {
+                            w.arrived[i].insert(hash, Arc::new(fb));
+                        }
+                        Ok(())
+                    };
+                    let r = p.fetch_blocks_into(&hashes, PIPELINE_DEPTH, wanted, put);
+                    if blocks > 0 {
+                        let mut w = work.lock().unwrap();
+                        let e = w.fetched.entry(p.addr).or_insert((0, 0));
+                        e.0 += blocks;
+                        e.1 += bytes;
+                    }
+                    match r {
+                        Ok(()) => {
                             shared.peers.put(p);
-                            Ok(r)
+                            Ok(())
                         }
                         Err(e) => {
+                            let e = bad.unwrap_or_else(|| e.to_string());
                             let m = format!("peer {}: {e}", p.addr);
                             shared.peers.drop_peer(p);
                             Err(m)
@@ -622,19 +649,19 @@ fn full_check_heights(
                     }
                 }
             };
-            let fbs = match fetched {
-                Ok((fbs, bytes)) => {
+            let fbs: Vec<Arc<FullBlock>> = match fetched {
+                Ok(()) => {
                     let mut w = work.lock().unwrap();
                     w.running[i] -= 1;
-                    if let Some(a) = addr {
-                        let e = w.fetched.entry(a).or_insert((0, 0));
-                        e.0 += fbs.len();
-                        e.1 += bytes;
+                    // every block of the piece is there, from this peer or the other one, unless
+                    // the piece is done or the check ends (seen above)
+                    let all = todo
+                        .iter()
+                        .map(|(h, _)| w.arrived[i].get(&chain.get(*h).unwrap().hash()).cloned());
+                    match all.collect() {
+                        Some(fbs) => fbs,
+                        None => continue,
                     }
-                    if w.done[i] {
-                        continue; // the other copy arrived first
-                    }
-                    fbs
                 }
                 Err(m) => {
                     let mut w = work.lock().unwrap();
@@ -716,8 +743,7 @@ fn full_check_heights(
             let mut w = work.lock().unwrap();
             if !w.done[i] {
                 if all_checked {
-                    w.done[i] = true;
-                    advance(&mut w);
+                    finish(&mut w, i);
                 } else if w.running[i] == 0 {
                     w.queue.push_front(i);
                 }

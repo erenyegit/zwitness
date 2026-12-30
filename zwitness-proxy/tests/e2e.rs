@@ -229,6 +229,11 @@ enum PeerKind {
     BadAuth,
     /// right header, one transaction byte changed (does not parse or fails the merkle root)
     BadTxs,
+    /// right header, and a transaction that parses but is another one (see `another_tx`)
+    AnotherTx,
+    /// like `Slow` with these milliseconds, and from this block of a connection on (counted from
+    /// 0) like `AnotherTx`
+    TurnsBad(u64, usize),
     /// knows the chain from `NU7_END` on, and does not have the block `HeldBack` names
     FromNu7(&'static HeldBack),
     /// knows more headers than one message holds; closes the connection when it is asked for
@@ -276,6 +281,20 @@ fn alter_txs(raw: &[u8]) -> Vec<u8> {
     b
 }
 
+/// `raw` with one byte of its first transaction changed so that the block still parses: the same
+/// header, another txid. Only the header's merkle root tells it from the real block.
+fn another_tx(raw: &[u8], h: u32) -> Vec<u8> {
+    let real = parse_full_block(raw, h).unwrap();
+    (zwitness_core::params::HEADER_SIZE + 1..raw.len())
+        .find_map(|i| {
+            let mut b = raw.to_vec();
+            b[i] ^= 1;
+            let f = parse_full_block(&b, h).ok()?;
+            (f.header == real.header && f.txids != real.txids).then_some(b)
+        })
+        .expect("a byte that changes a txid and nothing else")
+}
+
 fn fake_peer() -> SocketAddr {
     fake_peer_kind(PeerKind::Honest).0
 }
@@ -312,6 +331,7 @@ fn serve_peer(mut s: std::net::TcpStream, kind: PeerKind, getdata: Arc<AtomicUsi
     let send = |s: &mut std::net::TcpStream, cmd: &str, p: &[u8]| {
         let _ = s.write_all(&codec::encode(cmd, p));
     };
+    let mut blocks_sent = 0;
     loop {
         let Ok(Ok((cmd, p))) = read_message(&mut s) else {
             return;
@@ -377,7 +397,7 @@ fn serve_peer(mut s: std::net::TcpStream, kind: PeerKind, getdata: Arc<AtomicUsi
                 let inv = codec::parse_inv(&p).unwrap();
                 let mut missing = Vec::new();
                 for (_, hash) in inv {
-                    if let PeerKind::Slow(ms) = kind {
+                    if let PeerKind::Slow(ms) | PeerKind::TurnsBad(ms, _) = kind {
                         thread::sleep(std::time::Duration::from_millis(ms));
                     }
                     let h = if kind == PeerKind::WrongBlock {
@@ -405,11 +425,16 @@ fn serve_peer(mut s: std::net::TcpStream, kind: PeerKind, getdata: Arc<AtomicUsi
                         Some(match kind {
                             PeerKind::BadAuth => alter_auth(&b, h).unwrap_or(b),
                             PeerKind::BadTxs => alter_txs(&b),
+                            PeerKind::AnotherTx => another_tx(&b, h),
+                            PeerKind::TurnsBad(_, n) if blocks_sent >= n => another_tx(&b, h),
                             _ => b,
                         })
                     });
                     match raw {
-                        Some(b) => send(&mut s, "block", &b),
+                        Some(b) => {
+                            send(&mut s, "block", &b);
+                            blocks_sent += 1;
+                        }
                         None => missing.push(hash),
                     }
                 }
@@ -1918,6 +1943,155 @@ async fn slow_silent_and_wrong_peers_do_not_stop_a_range() {
     assert!(counts[3].load(SeqCst) > 0, "getdata per peer: {counts:?}");
 }
 
+/// Two peers fetch the last pieces of a range from both ends. What one of them has sent is not
+/// asked from the other, a slow one does not hold the piece up, and both stay connected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_peers_share_the_last_piece_of_a_range() {
+    // A piece of 35 blocks, which is three getdata of at most 16 with two of them sent at once,
+    // and a piece of one block, which is one getdata. Whichever peer began with the large piece,
+    // the other one joins it after the small one. Two whole copies would be 1 + 3 + 3.
+    for (kinds, least, most) in [
+        // equally fast: when the first two are answered, the rest has come from the other peer
+        ([PeerKind::Slow(80), PeerKind::Slow(80)], 5, 1 + 2 + 2),
+        // one is slow: the other one also asks for what the slow one was asked for
+        ([PeerKind::Slow(150), PeerKind::Slow(10)], 4, 1 + 2 + 3),
+    ] {
+        let (mut w, counts, shared) = start_peers_shared(Mode::Honest, &kinds, 35, None).await;
+        wait_tip(&mut w, UP_TIP).await;
+        let heights: Vec<u32> = (H0 + 1..=H0 + 30).chain(H0 + 113..=H0 + 118).collect();
+        let asked = || counts.iter().map(|c| c.load(SeqCst)).sum::<usize>();
+        for _ in 0..2 {
+            for b in &mut shared.v.write().unwrap().blocks {
+                b.full_checked = false;
+            }
+            let before = asked();
+            let (s, hs) = (shared.clone(), heights.clone());
+            tokio::task::spawn_blocking(move || {
+                let cancel = AtomicBool::new(false);
+                zwitness_proxy::state::ensure_full_checked_at(&s, None, hs, &cancel)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            let getdata = asked() - before;
+            // 4: the other peer came too late to join in, which only happens next to a fast one
+            assert!(
+                (least..=most).contains(&getdata),
+                "{kinds:?}: {getdata} getdata"
+            );
+            let v = shared.v.read().unwrap();
+            assert!(heights.iter().all(|h| v.served(*h).unwrap().full_checked));
+            assert_eq!(shared.peers.connected(), 2);
+        }
+    }
+}
+
+/// Peers of these kinds and a state with every block up to the tip, without a wallet and without a
+/// syncer that goes on: nothing but the peers' listeners is left of it after the test.
+async fn synced_once(kinds: &[PeerKind], piece: usize) -> (Arc<Shared>, Vec<Arc<AtomicUsize>>) {
+    let up = serve(CompactTxStreamerServer::new(FakeUp {
+        mode: Mode::Honest,
+        blocks: compact(),
+        txs: raw_txs(),
+        tip_hash: headers()[(UP_TIP - H0) as usize].hash(),
+        altered: AtomicBool::new(false),
+        hold: None,
+        valve: Arc::default(),
+    }))
+    .await;
+    let (peers, counts) = kinds.iter().map(|k| fake_peer_kind(*k)).unzip();
+    let mut cfg = Config::mainnet(&format!("http://{up}"), Start::Nu8);
+    cfg.peers = PeerSource::Fixed(peers);
+    cfg.target_peers = kinds.len();
+    cfg.full_check_piece = piece;
+    let client = connect_upstream_with(&cfg.upstream, std::time::Duration::from_secs(1))
+        .await
+        .unwrap();
+    let shared = Shared::new(cfg);
+    let mut syncer = Syncer::new(shared.clone(), tokio::runtime::Handle::current(), client);
+    tokio::task::spawn_blocking(move || syncer.round().unwrap_or_else(|e| panic!("{}", e.msg)))
+        .await
+        .unwrap();
+    (shared, counts)
+}
+
+/// Full-checks the 35 blocks with full-block data that `two_peers_share_the_last_piece_of_a_range`
+/// uses, or the first `n` of them and one more, as if none of them had been checked before.
+async fn check_again(
+    shared: &Arc<Shared>,
+    n: usize,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), zwitness_proxy::state::FullCheckError> {
+    for b in &mut shared.v.write().unwrap().blocks {
+        b.full_checked = false;
+    }
+    let all = (H0 + 1..=H0 + 30).chain(H0 + 113..=H0 + 117);
+    let heights = all.take(n).chain((n < 35).then_some(H0 + 118)).collect();
+    let s = shared.clone();
+    tokio::task::spawn_blocking(move || {
+        zwitness_proxy::state::ensure_full_checked_at(&s, None, heights, &cancel)
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_copy_does_not_replace_the_block_that_was_checked() {
+    // 30 blocks, all asked of both peers at once, from opposite ends. The peers are equally fast,
+    // so from its 19th block on the second one sends only what has arrived from the first one,
+    // and those copies are bad ones.
+    let kinds = [PeerKind::Slow(40), PeerKind::TurnsBad(40, 18)];
+    let (shared, counts) = synced_once(&kinds, 30).await;
+    let asked = || counts.iter().map(|c| c.load(SeqCst)).sum::<usize>();
+    let before = asked();
+    let r = check_again(&shared, 30, Arc::default()).await;
+    assert!(r.is_ok(), "{r:?}");
+    // the last block alone, and the 30 of each peer
+    assert_eq!(asked() - before, 1 + 2 + 2);
+    // nobody looked at the bad copies
+    assert_eq!(shared.peers.connected(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_peer_sent_before_it_failed_is_not_asked_for_again() {
+    let kinds = [PeerKind::Honest, PeerKind::TurnsBad(0, 18)];
+    let (shared, counts) = synced_once(&kinds, 35).await;
+    let asked = |i: usize| counts[i].load(SeqCst);
+    // one piece, so one peer at a time; which one begins is not fixed
+    for _ in 0..50 {
+        let before = [asked(0), asked(1)];
+        let r = check_again(&shared, 35, Arc::default()).await;
+        assert!(r.is_ok(), "{r:?}");
+        if asked(1) > before[1] {
+            // 18 blocks were good; the other 17 are two getdata, and all 35 would be three
+            assert_eq!(asked(0) - before[0], 2);
+            return;
+        }
+        assert_eq!(asked(0) - before[0], 3);
+    }
+    panic!("the peer that fails was never asked");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_that_is_no_longer_wanted_asks_for_no_more_blocks() {
+    let (shared, counts) = synced_once(&[PeerKind::Slow(30)], 35).await;
+    let before = counts[0].load(SeqCst);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let c = cancel.clone();
+    let check = check_again(&shared, 35, cancel);
+    let stop = async {
+        while counts[0].load(SeqCst) == before {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        c.store(true, SeqCst);
+    };
+    let (r, ()) = tokio::join!(check, stop);
+    assert!(r.is_ok(), "{r:?}");
+    // two getdata were sent at the start; the third one is for the last three blocks
+    assert_eq!(counts[0].load(SeqCst) - before, 2);
+    assert_eq!(shared.peers.connected(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn altered_block_in_a_parallel_range_ends_the_stream_before_it() {
     let t = block_with_output(H0 + 10, H0 + 30);
@@ -2284,14 +2458,16 @@ async fn peer_with_bad_transactions_is_skipped_not_blamed_on_upstream() {
             .is_ok();
         assert!(!ok, "altered block {h} still passes");
     }
-    let (mut w, counts) = start_peers(Mode::Honest, &[PeerKind::BadTxs, PeerKind::Honest], 4).await;
-    tip(&mut w, 60).await.unwrap();
-    let bs = range(&mut w, H0 + 1, H0 + 30, vec![]).await.unwrap();
-    assert_eq!(bs.len(), 30);
-    assert!(
-        counts[0].load(SeqCst) > 0,
-        "the bad peer was never asked: {counts:?}"
-    );
+    for kind in [PeerKind::BadTxs, PeerKind::AnotherTx] {
+        let (mut w, counts) = start_peers(Mode::Honest, &[kind, PeerKind::Honest], 4).await;
+        tip(&mut w, 60).await.unwrap();
+        let bs = range(&mut w, H0 + 1, H0 + 30, vec![]).await.unwrap();
+        assert_eq!(bs.len(), 30);
+        assert!(
+            counts[0].load(SeqCst) > 0,
+            "the bad peer was never asked: {counts:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3017,7 +3193,7 @@ async fn concurrent_requests_share_full_block_fetches() {
         }
         getdata.push(counts.iter().map(|c| c.load(SeqCst)).sum::<usize>());
     }
-    // one range sends one getdata per piece (plus an extra copy of a slow last piece); four
+    // one range sends one getdata per piece (plus a few more for the last pieces); four
     // that fetched the blocks in flight separately send about twice as many (measured 19 to
     // 23 against 10 to 11), four that started apart about four times as many
     assert!(

@@ -429,6 +429,54 @@ fn pipelined_fetch_matches_sequential_with_mixed_sizes() {
     }
 }
 
+/// A block that is not wanted any more is not asked for, the answers to earlier requests are still
+/// read, and the connection can be used for the next request.
+#[test]
+fn blocks_that_are_not_wanted_any_more_are_not_asked_for() {
+    use std::cell::RefCell;
+    use std::sync::atomic::Ordering::SeqCst;
+    let sizes: Vec<usize> = (0..70).map(|i| 2_000 + i * 37).collect();
+    let (blocks, hashes) = sized_blocks(&sizes);
+    for depth in [1, 2] {
+        // after this many blocks nothing is wanted; the requests sent by then are 16 blocks each
+        for (enough, requests) in [(0, 0), (1, depth), (16, depth), (17, depth + 1)] {
+            let (addr, count) = zebra_like_peer(blocks.clone());
+            let mut p = Peer::connect(addr, Duration::from_secs(5)).unwrap();
+            let got = RefCell::new(Vec::new());
+            let wanted = |_: &[u8; 32]| got.borrow().len() < enough;
+            let put = |h: [u8; 32], b: Vec<u8>| {
+                got.borrow_mut().push((h, b));
+                Ok(())
+            };
+            p.fetch_blocks_into(&hashes, depth, wanted, put).unwrap();
+            let all: Vec<_> = hashes.iter().copied().zip(blocks.clone()).collect();
+            assert_eq!(got.into_inner(), all[..16 * requests], "{depth}, {enough}");
+            assert_eq!(count.load(SeqCst), requests, "depth {depth}, {enough}");
+            assert_eq!(p.fetch_blocks(&hashes, depth).unwrap(), blocks);
+        }
+        // every third block is there already
+        let (addr, _) = zebra_like_peer(blocks.clone());
+        let mut p = Peer::connect(addr, Duration::from_secs(5)).unwrap();
+        let mut got = Vec::new();
+        let there: Vec<[u8; 32]> = hashes.iter().copied().step_by(3).collect();
+        let put = |h, _| {
+            got.push(h);
+            Ok(())
+        };
+        p.fetch_blocks_into(&hashes, depth, |h| !there.contains(h), put)
+            .unwrap();
+        let rest: Vec<[u8; 32]> = hashes
+            .iter()
+            .copied()
+            .filter(|h| !there.contains(h))
+            .collect();
+        assert_eq!(got, rest);
+        // an error of the receiver ends the fetch
+        let bad = |_, _| Err(zwitness_core::Error::Malformed("no".into()));
+        assert!(p.fetch_blocks_into(&hashes, depth, |_| true, bad).is_err());
+    }
+}
+
 #[test]
 fn pipelined_fetch_reports_a_missing_block() {
     let (blocks, hashes) = sized_blocks(&[3_000; 40]);

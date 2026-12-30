@@ -15,7 +15,12 @@ RESOURCES
   request that has a place waits for its turns.
 - The limit per connection is not a limit per user, wallet or IP address. A wallet that opens several
   connections counts once for each, so two greedy connections can take every place.
-- A check ends when its wallet leaves, but only after the request to a peer that is under way.
+- A check ends when its wallet leaves, but only after the answers to the block requests already sent:
+  at most two per peer, of up to 16 blocks each.
+- The last pieces of a range are fetched from two peers, so that a slow one does not hold them up. When
+  one copy has passed the check, the other peer is asked for no more of it, but what it was already
+  asked for is still received. That data is not used and not looked at, so a bad block in it goes
+  unnoticed. The request ends only when it has arrived.
 
 HEALTH REPORT (--health)
 - "working" means that no known sign of trouble is present. It does not mean that the header tip is
