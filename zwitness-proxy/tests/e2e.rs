@@ -28,7 +28,7 @@ use zwitness_proxy::rpc::compact_tx_streamer_client::CompactTxStreamerClient;
 use zwitness_proxy::rpc::compact_tx_streamer_server::{CompactTxStreamer, CompactTxStreamerServer};
 use zwitness_proxy::rpc::*;
 use zwitness_proxy::service::ProxyService;
-use zwitness_proxy::state::{Shared, StoredBlock, Verified};
+use zwitness_proxy::state::{PackedBlock, Shared, StoredBlock, Verified};
 use zwitness_proxy::syncer::Syncer;
 use zwitness_proxy::{Config, PeerSource, Start, connect_upstream_with, server_tls};
 
@@ -2460,7 +2460,7 @@ async fn replaced_blocks_restore_the_history_without_a_full_rebuild() {
             let mut v = shared.v.write().unwrap();
             let n = v.blocks.len();
             for b in &mut v.blocks[n - depth..] {
-                Arc::make_mut(&mut b.block).hash[0] ^= 1;
+                change(b, |b| b.hash[0] ^= 1);
             }
         }
         let end = Instant::now() + std::time::Duration::from_secs(60);
@@ -2615,7 +2615,7 @@ async fn peer_with_altered_auth_data_does_not_make_the_proxy_drop_blocks() {
         if checked == Some(UP_TIP) {
             let mut v = shared.v.write().unwrap();
             let n = v.blocks.len();
-            Arc::make_mut(&mut v.blocks[n - 1].block).hash[0] ^= 1;
+            change(&mut v.blocks[n - 1], |b| b.hash[0] ^= 1);
         }
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }
@@ -2698,13 +2698,20 @@ async fn wait_witness_file(p: &std::path::Path, n: usize) -> Vec<u8> {
     }
 }
 
+/// Changes a stored block.
+fn change(b: &mut StoredBlock, f: impl FnOnce(&mut CompactBlock)) {
+    let mut cb = b.block.open();
+    f(&mut cb);
+    b.block = Arc::new(PackedBlock::new(&cb).unwrap());
+}
+
 /// Heights of the stored blocks that count as compared with their full block.
 fn full_checked(shared: &Shared) -> Vec<u32> {
     let v = shared.v.read().unwrap();
     v.blocks
         .iter()
         .filter(|b| b.full_checked)
-        .map(|b| b.block.height as u32)
+        .map(|b| b.block.open().height as u32)
         .collect()
 }
 
@@ -2798,7 +2805,7 @@ async fn two_agreeing_lying_peers_do_not_make_the_proxy_drop_blocks() {
         if checked == Some(UP_TIP) {
             let mut v = shared.v.write().unwrap();
             let n = v.blocks.len();
-            Arc::make_mut(&mut v.blocks[n - 1].block).hash[0] ^= 1;
+            change(&mut v.blocks[n - 1], |b| b.hash[0] ^= 1);
         }
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     }
@@ -3323,7 +3330,7 @@ async fn streams_refuse_blocks_that_do_not_link() {
     {
         let mut v = shared.v.write().unwrap();
         let k = (t - v.start) as usize;
-        Arc::make_mut(&mut v.blocks[k].block).prev_hash[0] ^= 1;
+        change(&mut v.blocks[k], |b| b.prev_hash[0] ^= 1);
     }
     let (got, e) = range_partial(&mut w, H0 + 1, UP_TIP).await;
     let e = e.expect("an error");
@@ -3373,7 +3380,7 @@ async fn check_while_changing(
 async fn check_of_a_replaced_block_ends() {
     let r = check_while_changing(|v, h| {
         let k = (h - v.start) as usize;
-        Arc::make_mut(&mut v.blocks[k].block).time += 1;
+        change(&mut v.blocks[k], |b| b.time += 1);
     })
     .await;
     match r {
@@ -3424,7 +3431,7 @@ async fn block_replaced_during_a_checked_stream_ends_it() {
         // what a reorg leaves: another block at t, not checked yet
         let mut v = shared.v.write().unwrap();
         let k = (t - v.start) as usize;
-        Arc::make_mut(&mut v.blocks[k].block).time += 1;
+        change(&mut v.blocks[k], |b| b.time += 1);
         v.blocks[k].full_checked = false;
     }
     let mut last = first.height;
@@ -3608,7 +3615,7 @@ async fn failed_history_rebuild_starts_over_without_blaming_upstream() {
         // and a reason to restore: the last blocks look like another branch's
         let n = v.blocks.len();
         for b in &mut v.blocks[n - 3..] {
-            Arc::make_mut(&mut b.block).hash[0] ^= 1;
+            change(b, |b| b.hash[0] ^= 1);
         }
     }
     let end = Instant::now() + std::time::Duration::from_secs(60);
@@ -3685,7 +3692,7 @@ async fn service_without_syncer_with(
         c.checked_tip = v.checked_tip;
         c.caught_up = v.caught_up;
         for b in &v.blocks {
-            c.push(b.clone());
+            c.push(b.clone(), &b.block.open());
         }
     }
     let svc = Arc::new(ProxyService::new(shared.clone(), client));
@@ -3905,7 +3912,7 @@ fn other_branch(real: &[StoredBlock], from: u32, swap: Option<&Conflict>) -> Vec
         if h < from {
             continue;
         }
-        let block = Arc::make_mut(&mut b.block);
+        let mut block = b.block.open();
         block.hash[0] ^= 1;
         if h > from {
             block.prev_hash[0] ^= 1;
@@ -3917,6 +3924,7 @@ fn other_branch(real: &[StoredBlock], from: u32, swap: Option<&Conflict>) -> Vec
             b.txids[k] = c.other.0;
             block.vtx[k].txid = c.other.0.to_vec();
         }
+        b.block = Arc::new(PackedBlock::new(&block).unwrap());
     }
     out
 }
@@ -3926,7 +3934,7 @@ fn replace_blocks(shared: &Shared, from: u32, by: &[StoredBlock]) {
     let mut v = shared.v.write().unwrap();
     v.truncate(from - 1);
     for b in &by[(from - H0) as usize..] {
-        v.push(b.clone());
+        v.push(b.clone(), &b.block.open());
     }
     v.checked_tip = v.store_tip();
 }
@@ -4012,9 +4020,9 @@ async fn a_history_does_not_join_two_chains() {
         assert_eq!(first.data, c.other.1);
 
         valve.pause.store(false, SeqCst);
-        let hash = &real[(UP_TIP - H0) as usize].block.hash;
+        let hash = real[(UP_TIP - H0) as usize].block.hash();
         wait_state(&shared, "back on the real branch", |v| {
-            v.served(UP_TIP).is_some_and(|b| b.block.hash == *hash)
+            v.served(UP_TIP).is_some_and(|b| b.block.hash() == hash)
         })
         .await;
         let _ = feed.send(mined(&c.real, c.height)).await;
@@ -4122,8 +4130,8 @@ async fn a_history_ends_in_success_only_on_the_chain_it_began_on() {
                 None => shared.v.write().unwrap().truncate(hi - 1),
                 Some(by) => replace_blocks(&shared, c.height, by),
             }
-            let at_hi = |v: &Verified| v.served(hi).map(|b| b.block.hash.clone());
-            let real_hash = Some(real[(hi - H0) as usize].block.hash.clone());
+            let at_hi = |v: &Verified| v.served(hi).map(|b| b.block.hash());
+            let real_hash = Some(real[(hi - H0) as usize].block.hash());
             assert_ne!(at_hi(&shared.v.read().unwrap()), real_hash);
             replace_blocks(&shared, c.height, &real);
             assert_eq!(at_hi(&shared.v.read().unwrap()), real_hash);
@@ -4183,7 +4191,7 @@ fn branch_before(real: &[StoredBlock], c: &Conflict) -> Vec<StoredBlock> {
     let b = &mut old[(uh - H0) as usize];
     let k = b.txids.iter().position(|t| t[..] == id[..]).unwrap();
     b.txids[k][0] ^= 1;
-    Arc::make_mut(&mut b.block).vtx[k].txid[0] ^= 1;
+    change(b, |b| b.vtx[k].txid[0] ^= 1);
     for b in &mut old {
         b.full_checked = true;
     }
@@ -4267,7 +4275,7 @@ async fn an_upstream_that_is_ahead_in_a_reorg_did_not_lose_data() {
     valve.pause.store(true, SeqCst);
     wait_state(&shared, "held a round", |_| valve.paused.load(SeqCst) == 1).await;
     let real = shared.v.read().unwrap().blocks.clone();
-    let at = |b: &[StoredBlock], h: u32| b[(h - H0) as usize].block.hash.clone();
+    let at = |b: &[StoredBlock], h: u32| b[(h - H0) as usize].block.hash();
     let old = branch_before(&real, &c);
     for h in [utxo().0, c.height, UP_TIP] {
         assert_ne!(at(&old, h), at(&real, h));
@@ -4281,7 +4289,7 @@ async fn an_upstream_that_is_ahead_in_a_reorg_did_not_lose_data() {
     valve.pause.store(false, SeqCst);
     let hash = at(&real, UP_TIP);
     wait_state(&shared, "on the branch of upstream", |v| {
-        v.served(UP_TIP).is_some_and(|b| b.block.hash == hash)
+        v.served(UP_TIP).is_some_and(|b| b.block.hash() == hash)
     })
     .await;
     let after = calls_about_mined_transactions(&mut w, &valve, &c).await;
@@ -4398,12 +4406,12 @@ async fn only_an_answer_about_the_same_block_is_lost_data() {
     let spent_at = H0 + 25;
     let mut ours = real.clone();
     let (_, txid, index, _) = utxo();
-    Arc::make_mut(&mut ours[(spent_at - H0) as usize].block).vtx[0]
-        .vin
-        .push(zwitness_core::compact::CompactTxIn {
+    change(&mut ours[(spent_at - H0) as usize], |b| {
+        b.vtx[0].vin.push(zwitness_core::compact::CompactTxIn {
             prevout_txid: txid,
             prevout_index: index,
-        });
+        })
+    });
     replace_blocks(&shared, H0 + 1, &ours);
 
     let not_ours = |height: u64| RawTransaction {
@@ -4507,7 +4515,7 @@ async fn only_an_answer_about_the_same_block_is_lost_data() {
         let turned = {
             let mut b = hex::decode(&same).unwrap();
             b.reverse();
-            assert_eq!(b, ours[(h - H0) as usize].block.hash);
+            assert_eq!(b, ours[(h - H0) as usize].block.hash());
             hex::encode(b)
         };
         for (tree, answer, want) in [
@@ -5373,7 +5381,7 @@ async fn a_proxy_that_falls_behind_later_still_names_its_newest_block() {
     {
         let mut v = shared.v.write().unwrap();
         for b in &mut v.blocks[(CUT + 1 - H0) as usize..] {
-            Arc::make_mut(&mut b.block).hash[0] ^= 1;
+            change(b, |b| b.hash[0] ^= 1);
         }
     }
     wait_tip(&mut w, CUT).await;
@@ -5402,7 +5410,7 @@ async fn a_sync_that_starts_over_is_on_the_way_again() {
         }
         v.start_tree.as_mut().unwrap().sapling_tree = "zz".into();
         let n = v.blocks.len();
-        Arc::make_mut(&mut v.blocks[n - 1].block).hash[0] ^= 1;
+        change(&mut v.blocks[n - 1], |b| b.hash[0] ^= 1);
     }
     wait_state(&shared, "started over", |v| {
         v.history_restores.1 == 1 && v.checked_tip == Some(CUT)

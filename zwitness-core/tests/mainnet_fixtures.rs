@@ -646,7 +646,7 @@ fn restore_from_a_mark_equals_appending() {
         if m > to + 1 {
             continue;
         }
-        let mut r = EpochHistory::restore(start, &marks[m], &leaves[..=to]).unwrap();
+        let mut r = EpochHistory::restore(start, &marks[m], leaves[..=to].iter().copied()).unwrap();
         assert_eq!(
             (r.history_root(), r.tree_sizes()),
             after[to],
@@ -667,21 +667,21 @@ fn restore_from_a_mark_equals_appending() {
         }
     }
     // a mark taken after `to`, or frontiers that do not lead to the stored roots, are refused
-    assert!(EpochHistory::restore(start, &marks[50], &leaves[..=20]).is_err());
+    assert!(EpochHistory::restore(start, &marks[50], leaves[..=20].iter().copied()).is_err());
     let mut wrong = leaves[..=30].to_vec();
     wrong[30].3.orchard[0] ^= 1;
-    assert!(EpochHistory::restore(start, &marks[10], &wrong).is_err());
+    assert!(EpochHistory::restore(start, &marks[10], wrong.iter().copied()).is_err());
     // a gap in the heights
     let mut gap = leaves[..=12].to_vec();
     gap.remove(6);
-    assert!(EpochHistory::restore(start, &marks[3], &gap).is_err());
+    assert!(EpochHistory::restore(start, &marks[3], gap.into_iter()).is_err());
     // the mark is at the last block (nothing appended): its frontiers are still compared with
     // that block's roots
-    assert!(EpochHistory::restore(start, &marks[31], &leaves[..=30]).is_ok());
-    assert!(EpochHistory::restore(start, &marks[31], &wrong).is_err());
+    assert!(EpochHistory::restore(start, &marks[31], leaves[..=30].iter().copied()).is_ok());
+    assert!(EpochHistory::restore(start, &marks[31], wrong.into_iter()).is_err());
     let mut wrong_sapling = leaves[..=30].to_vec();
     wrong_sapling[30].3.sapling[0] ^= 1;
-    assert!(EpochHistory::restore(start, &marks[31], &wrong_sapling).is_err());
+    assert!(EpochHistory::restore(start, &marks[31], wrong_sapling.into_iter()).is_err());
 }
 
 /// A commitment of the wrong length (a block that skipped `verify_compact_block`) is an error,

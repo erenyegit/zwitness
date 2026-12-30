@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use prost::Message;
 use zwitness_core::chain::HeaderChain;
 use zwitness_core::compact::{ChainMetadata, CompactBlock};
 use zwitness_core::fullblock::{FullBlock, compare_compact, parse_full_block};
@@ -22,11 +23,47 @@ use crate::rpc::TreeState;
 /// block hash (protocol order), encoded witnesses (`zwitness_core::txwitness::encode_block`).
 pub type WitnessRecord = (u32, [u8; 32], Vec<u8>);
 
+/// A compact block as it is kept: its hash and its encoding. Every field of an open block has its
+/// own allocation, together about four times the size of the encoding. A block is opened for as
+/// long as somebody reads it.
+///
+/// The encoding is always made here, never taken from outside, so two of these are equal exactly
+/// when their blocks are.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PackedBlock {
+    hash: [u8; 32],
+    bytes: Box<[u8]>,
+}
+
+impl PackedBlock {
+    /// `None` if the hash of `cb` is not 32 bytes long.
+    pub fn new(cb: &CompactBlock) -> Option<Self> {
+        Some(PackedBlock {
+            hash: cb.hash.as_slice().try_into().ok()?,
+            bytes: cb.encode_to_vec().into_boxed_slice(),
+        })
+    }
+
+    /// Block hash, protocol byte order.
+    pub fn hash(&self) -> [u8; 32] {
+        self.hash
+    }
+
+    /// The encoding of the block (protobuf).
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn open(&self) -> CompactBlock {
+        CompactBlock::decode(&*self.bytes).expect("encoded by `new`")
+    }
+}
+
 /// One verified block and what the proxy derived from it.
 #[derive(Clone)]
 pub struct StoredBlock {
     /// Shared: a full-block check holds the blocks it compares without copying them.
-    pub block: Arc<CompactBlock>,
+    pub block: Arc<PackedBlock>,
     pub txids: Vec<[u8; 32]>,
     pub roots: TreeRoots,
     /// Tree sizes after this block (Sapling, Orchard, Ironwood), computed by the proxy.
@@ -86,7 +123,7 @@ pub struct Verified {
     pub start_rejections: u32,
     /// A stored block that failed the full-block check (height and the block as compared): the
     /// syncer drops it and fetches it again.
-    pub bad_block: Option<(u32, CompactBlock)>,
+    pub bad_block: Option<(u32, PackedBlock)>,
 }
 
 impl Verified {
@@ -107,9 +144,11 @@ impl Verified {
         self.blocks.get((h - self.start) as usize)
     }
 
-    pub fn push(&mut self, b: StoredBlock) {
+    /// Stores the next block; `cb` is the block in `b`.
+    pub fn push(&mut self, b: StoredBlock, cb: &CompactBlock) {
+        debug_assert!(PackedBlock::new(cb).as_ref() == Some(&*b.block));
         let h = self.start + self.blocks.len() as u32;
-        for (tx, id) in b.block.vtx.iter().zip(&b.txids) {
+        for (tx, id) in cb.vtx.iter().zip(&b.txids) {
             self.txid_index.insert(*id, h);
             for i in &tx.vin {
                 if let Ok(t) = <[u8; 32]>::try_from(i.prevout_txid.as_slice()) {
@@ -129,7 +168,7 @@ impl Verified {
         let first = self.start + keep as u32;
         for (k, b) in self.blocks.drain(keep..).enumerate() {
             let bh = first + k as u32;
-            for (tx, id) in b.block.vtx.iter().zip(&b.txids) {
+            for (tx, id) in b.block.open().vtx.iter().zip(&b.txids) {
                 if self.txid_index.get(id) == Some(&bh) {
                     self.txid_index.remove(id);
                 }
@@ -163,7 +202,7 @@ pub type PriorSubtrees = [Option<(String, Vec<crate::rpc::SubtreeRoot>)>; 3];
 /// instead of fetching it again.
 #[derive(Default)]
 pub struct InFlight {
-    claims: Mutex<HashMap<Vec<u8>, (u64, usize)>>,
+    claims: Mutex<HashMap<[u8; 32], (u64, usize)>>,
     released: Condvar,
     next_check: AtomicU64,
 }
@@ -178,17 +217,17 @@ impl InFlight {
     fn claim<'a, 'b>(
         &'a self,
         check: u64,
-        blocks: &[(u32, &'b CompactBlock)],
-    ) -> (Vec<(u32, &'b CompactBlock)>, Claims<'a>) {
+        blocks: &[(u32, &'b PackedBlock)],
+    ) -> (Vec<(u32, &'b PackedBlock)>, Claims<'a>) {
         let mut m = self.claims.lock().unwrap();
         let mut mine = Vec::new();
         let mut keys = Vec::new();
         for &(h, cb) in blocks {
-            let e = m.entry(cb.hash.clone()).or_insert((check, 0));
+            let e = m.entry(cb.hash()).or_insert((check, 0));
             if e.0 == check {
                 e.1 += 1;
                 mine.push((h, cb));
-                keys.push(cb.hash.clone());
+                keys.push(cb.hash());
             }
         }
         (
@@ -213,7 +252,7 @@ impl InFlight {
 struct Claims<'a> {
     f: &'a InFlight,
     check: u64,
-    keys: Vec<Vec<u8>>,
+    keys: Vec<[u8; 32]>,
 }
 
 impl Drop for Claims<'_> {
@@ -282,7 +321,7 @@ impl Shared {
 
 /// The block as served to wallets: the proxy's own tree sizes, no unverifiable fields.
 pub fn servable(b: &StoredBlock) -> CompactBlock {
-    let mut cb = (*b.block).clone();
+    let mut cb = b.block.open();
     cb.chain_metadata = Some(ChainMetadata {
         sapling_commitment_tree_size: b.sizes.0,
         orchard_commitment_tree_size: b.sizes.1,
@@ -395,7 +434,7 @@ fn full_check_heights(
         return Ok(());
     }
     // the blocks are shared with the verified state, not copied
-    let (chain, blocks): (Arc<HeaderChain>, Vec<Option<Arc<CompactBlock>>>) = {
+    let (chain, blocks): (Arc<HeaderChain>, Vec<Option<Arc<PackedBlock>>>) = {
         let v = shared.v.read().unwrap();
         let chain = v
             .chain
@@ -483,7 +522,7 @@ fn full_check_heights(
     // The blocks of a piece not checked yet (by this check or another one). `None` when one of
     // them is no longer the verified block at its height (replaced or dropped by a reorg since
     // this check started): a check of the old block could never mark it, so the check ends.
-    let unchecked = |i: usize| -> Option<Vec<(u32, &CompactBlock)>> {
+    let unchecked = |i: usize| -> Option<Vec<(u32, &PackedBlock)>> {
         let v = shared.v.read().unwrap();
         let mut left = Vec::new();
         for k in piece_range(i) {
@@ -693,8 +732,9 @@ fn full_check_heights(
             };
             // Every compared field is covered by the txids, which the full block's merkle
             // root check tied to the header: a difference is upstream's.
-            for ((h, cb), fb) in todo.iter().zip(&fbs) {
-                if let Err(e) = compare_compact(cb, fb) {
+            let open: Vec<CompactBlock> = todo.iter().map(|(_, cb)| cb.open()).collect();
+            for (((h, cb), open), fb) in todo.iter().zip(&open).zip(&fbs) {
+                if let Err(e) = compare_compact(open, fb) {
                     write_between_readers(shared).bad_block = Some((*h, (*cb).clone()));
                     let m =
                         format!("upstream compact block {h} differs from the P2P full block: {e}");
@@ -704,9 +744,9 @@ fn full_check_heights(
             }
             // what a restart needs to repeat this check without the full blocks
             let mut witnesses: Vec<Option<Vec<u8>>> = if shared.cfg.data_dir.is_some() {
-                todo.iter()
+                open.iter()
                     .zip(&fbs)
-                    .map(|((_, cb), fb)| block_witness(cb, fb))
+                    .map(|(cb, fb)| block_witness(cb, fb))
                     .collect()
             } else {
                 Vec::new()
@@ -722,10 +762,8 @@ fn full_check_heights(
                         && *b.block == **cb
                     {
                         b.full_checked = true;
-                        if let Some(Some(wb)) = witnesses.get_mut(j).map(Option::take)
-                            && let Ok(hash) = <[u8; 32]>::try_from(cb.hash.as_slice())
-                        {
-                            new_witnesses.push((*h, hash, wb));
+                        if let Some(Some(wb)) = witnesses.get_mut(j).map(Option::take) {
+                            new_witnesses.push((*h, cb.hash(), wb));
                         }
                     }
                 }
@@ -791,7 +829,7 @@ mod tests {
     use super::*;
     use zwitness_core::compact::{CompactTx, CompactTxIn};
 
-    fn block(h: u32, spends: &[([u8; 32], u32)]) -> StoredBlock {
+    fn push(v: &mut Verified, h: u32, spends: &[([u8; 32], u32)]) {
         let tx = CompactTx {
             index: 0,
             txid: vec![h as u8; 32],
@@ -805,12 +843,14 @@ mod tests {
             ..Default::default()
         };
         let z = [0u8; 32];
-        StoredBlock {
-            block: Arc::new(CompactBlock {
-                height: h as u64,
-                vtx: vec![tx],
-                ..Default::default()
-            }),
+        let cb = CompactBlock {
+            height: h as u64,
+            hash: vec![h as u8; 32],
+            vtx: vec![tx],
+            ..Default::default()
+        };
+        let b = StoredBlock {
+            block: Arc::new(PackedBlock::new(&cb).unwrap()),
             txids: vec![[h as u8; 32]],
             roots: TreeRoots {
                 sapling: z,
@@ -820,7 +860,8 @@ mod tests {
             sizes: (0, 0, 0),
             full_checked: false,
             subtrees: Default::default(),
-        }
+        };
+        v.push(b, &cb);
     }
 
     /// Block 101 really spends `o`; block 103 (from upstream, not yet full-checked) claims
@@ -832,15 +873,50 @@ mod tests {
             start: 100,
             ..Default::default()
         };
-        v.push(block(100, &[]));
-        v.push(block(101, &[o]));
-        v.push(block(102, &[]));
-        v.push(block(103, &[o]));
+        push(&mut v, 100, &[]);
+        push(&mut v, 101, &[o]);
+        push(&mut v, 102, &[]);
+        push(&mut v, 103, &[o]);
         assert_eq!(v.spent.get(&o), Some(&vec![101, 103]));
         v.truncate(102);
         assert_eq!(v.spent.get(&o), Some(&vec![101]));
         v.truncate(100);
         assert_eq!(v.spent.get(&o), None);
         assert!(v.spent.is_empty() && v.txid_index.len() == 1);
+    }
+
+    /// What is kept of a real block gives that block back, and is equal to nothing else.
+    #[test]
+    fn a_packed_block_is_the_block() {
+        let file = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../zwitness-core/tests/fixtures/compact.bin"
+        );
+        let (raw, mut at, mut seen) = (std::fs::read(file).unwrap(), 0, Vec::new());
+        while at < raw.len() {
+            let n = u32::from_le_bytes(raw[at + 4..at + 8].try_into().unwrap()) as usize;
+            let cb = CompactBlock::decode_bytes(&raw[at + 8..at + 8 + n]).unwrap();
+            at += 8 + n;
+            let packed = PackedBlock::new(&cb).unwrap();
+            assert!(packed.open() == cb && packed.hash()[..] == cb.hash[..]);
+            assert_eq!(packed.bytes(), cb.encode_to_vec());
+            // the same block written in another way (a field nobody knows at its end)
+            let odd = [packed.bytes(), &[0xc0, 0x3e, 1]].concat();
+            let odd = CompactBlock::decode_bytes(&odd).unwrap();
+            assert!(PackedBlock::new(&odd).unwrap() == packed);
+            let mut other = cb.clone();
+            other.vtx.last_mut().unwrap().fee += 1;
+            assert!(packed != PackedBlock::new(&other).unwrap());
+            seen.push(packed);
+        }
+        assert!(seen.len() > 100);
+        for (i, a) in seen.iter().enumerate() {
+            assert_eq!(seen.iter().position(|b| a == b), Some(i));
+        }
+        let no_hash = CompactBlock {
+            hash: vec![1; 31],
+            ..Default::default()
+        };
+        assert!(PackedBlock::new(&no_hash).is_none());
     }
 }

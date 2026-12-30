@@ -33,6 +33,8 @@ fn main() {
         .unwrap()
         .expect("block file");
     let blocks = l.blocks;
+    // open for the rebuild only; the restore opens each block itself, as the proxy does
+    let open: Vec<CompactBlock> = blocks.iter().map(|b| b.open()).collect();
     let tip = start + blocks.len() as u32 - 1;
     assert!(chain.tip_height() >= tip);
     println!(
@@ -63,7 +65,7 @@ fn main() {
             if branch_id_at(x) != branch {
                 break;
             }
-            refs.push((x, chain.get(x).unwrap(), &blocks[i]));
+            refs.push((x, chain.get(x).unwrap(), &open[i]));
             i += 1;
             if points.contains(&x) {
                 break; // end the run here to record the state at this height
@@ -96,14 +98,12 @@ fn main() {
                 usable[usable.len() - 1]
             };
             let es = epoch_start(to);
-            let leaves: Vec<(u32, &BlockHeader, &CompactBlock, TreeRoots)> = (es..=to)
-                .map(|x| {
-                    let k = (x - start) as usize;
-                    (x, chain.get(x).unwrap(), &blocks[k], roots[k])
-                })
-                .collect();
+            let leaves = (es..to + 1).map(|x| {
+                let k = (x - start) as usize;
+                (x, chain.get(x).unwrap(), blocks[k].open(), roots[k])
+            });
             let t = Instant::now();
-            let r = EpochHistory::restore(es, mark, &leaves).unwrap();
+            let r = EpochHistory::restore(es, mark, leaves).unwrap();
             let secs = t.elapsed().as_secs_f64();
             let same = r.history_root() == root && r.tree_sizes() == sizes;
             println!(

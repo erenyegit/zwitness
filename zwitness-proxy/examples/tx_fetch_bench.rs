@@ -36,7 +36,7 @@ async fn main() {
     for conc in concs {
         let mut txs: Vec<(u32, Vec<u8>)> = Vec::new();
         for h in off..off + count {
-            for t in &l.blocks[(h - start) as usize].vtx {
+            for t in &l.blocks[(h - start) as usize].open().vtx {
                 txs.push((h, t.txid.clone()));
             }
         }

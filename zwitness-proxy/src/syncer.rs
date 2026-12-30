@@ -34,7 +34,7 @@ use zwitness_core::chain::HeaderChain;
 use zwitness_core::compact::{CompactBlock, verify_compact_block};
 use zwitness_core::fullblock::{compare_compact, parse_full_block};
 use zwitness_core::header::BlockHeader;
-use zwitness_core::history::{EpochHistory, TreeMark, TreeRoots};
+use zwitness_core::history::{EpochHistory, TreeMark};
 use zwitness_core::params::{branch_id_at, epoch_start};
 use zwitness_core::txwitness::check_block_witness;
 use zwitness_core::util::verify_threads;
@@ -44,7 +44,7 @@ use zwitness_p2p::sync::{MAX_BRANCH_LEN, bootstrap, sync_from_peer_for};
 use crate::health::{BEHIND, ErrorKind};
 use crate::rpc::compact_tx_streamer_client::CompactTxStreamerClient;
 use crate::rpc::{BlockId, BlockRange, ChainSpec, Empty, TreeState};
-use crate::state::{Shared, StoredBlock};
+use crate::state::{PackedBlock, Shared, StoredBlock};
 use crate::store::{BlockFile, HeaderFile, WitnessFile};
 
 type Client = CompactTxStreamerClient<Channel>;
@@ -78,7 +78,7 @@ pub struct Syncer {
     disk_tree: Option<TreeState>,
     /// Blocks read from the block file, not checked yet; they are checked and stored before
     /// anything new is asked from upstream.
-    disk: VecDeque<CompactBlock>,
+    disk: DiskBlocks,
     /// Note tree frontiers after some stored blocks (oldest first), taken from `history`
     /// while it matched the stored blocks: dropping blocks restores the history from the
     /// newest one below instead of recomputing every root since the epoch start.
@@ -200,6 +200,49 @@ fn caught_up(
                 && served_before.is_none_or(|before| checked >= before))
 }
 
+/// Blocks read from the block file, in order. They stay packed: what is stored later is the same
+/// packed block, and only the ones being checked are open.
+#[derive(Default)]
+struct DiskBlocks {
+    blocks: VecDeque<Arc<PackedBlock>>,
+    /// Blocks being opened on another thread.
+    ahead: Option<Ahead>,
+}
+
+type Ahead = (
+    Vec<Arc<PackedBlock>>,
+    thread::JoinHandle<VecDeque<CompactBlock>>,
+);
+
+impl DiskBlocks {
+    /// The first `n` blocks, packed and open. They stay here until [`Self::stored`]. Up to `then`
+    /// blocks after them are opened meanwhile, for the next call.
+    fn next(&mut self, n: usize, then: usize) -> (Vec<Arc<PackedBlock>>, VecDeque<CompactBlock>) {
+        fn open(blocks: &[Arc<PackedBlock>]) -> VecDeque<CompactBlock> {
+            blocks.iter().map(|b| b.open()).collect()
+        }
+        let packed: Vec<_> = self.blocks.iter().take(n).cloned().collect();
+        let same = |a: &[Arc<PackedBlock>]| {
+            a.len() == packed.len() && a.iter().zip(&packed).all(|(a, b)| Arc::ptr_eq(a, b))
+        };
+        let opened = match self.ahead.take() {
+            Some((a, t)) if same(&a) => t.join().expect("opens what was packed"),
+            _ => open(&packed),
+        };
+        let after: Vec<_> = self.blocks.iter().skip(n).take(then).cloned().collect();
+        if !after.is_empty() {
+            let a = after.clone();
+            self.ahead = Some((after, thread::spawn(move || open(&a))));
+        }
+        (packed, opened)
+    }
+
+    /// The first `n` are stored (fewer are left if everything was dropped, to start over).
+    fn stored(&mut self, n: usize) {
+        self.blocks.drain(..n.min(self.blocks.len()));
+    }
+}
+
 impl Syncer {
     pub fn new(shared: Arc<Shared>, rt: Handle, client: Client) -> Self {
         let start = shared.cfg.start_height();
@@ -234,7 +277,7 @@ impl Syncer {
             witness_used: (0, 0),
             disk_progress: (0, None),
             disk_tree: None,
-            disk: VecDeque::new(),
+            disk: DiskBlocks::default(),
             marks: Vec::new(),
             upstream_behind: false,
             headers_answered: false,
@@ -350,7 +393,7 @@ impl Syncer {
                     }
                 );
                 self.disk_tree = Some(l.start_tree);
-                self.disk = l.blocks.into();
+                self.disk.blocks = l.blocks.into();
             }
             Ok(None) => {}
             Err(e) => {
@@ -368,7 +411,7 @@ impl Syncer {
             return;
         };
         let t0 = Instant::now();
-        let blocks = self.disk.make_contiguous();
+        let blocks = self.disk.blocks.make_contiguous();
         match wf.load(blocks) {
             Ok(l) => {
                 if l.bytes > 0 {
@@ -443,7 +486,7 @@ impl Syncer {
     /// Drops blocks from height `h` on from the block file and from the queue of blocks read
     /// from it (they failed a check or were replaced).
     fn forget_disk_blocks_from(&mut self, h: u32) {
-        self.disk.clear();
+        self.disk.blocks.clear();
         self.disk_witness.clear();
         if let Some(bf) = self.block_file.as_mut()
             && let Err(e) = bf.cut(h.saturating_sub(self.start) as usize)
@@ -613,9 +656,9 @@ impl Syncer {
         // chain, so no full-block check pairs an old block with the new chain's header
         // (`handle_reorg` drops them right after).
         while let Some(c) = v.checked_tip {
-            let same = snapshot.get(c).is_some_and(|hd| {
-                hd.hash().as_slice() == v.blocks[(c - start) as usize].block.hash.as_slice()
-            });
+            let same = snapshot
+                .get(c)
+                .is_some_and(|hd| hd.hash() == v.blocks[(c - start) as usize].block.hash());
             if same {
                 break;
             }
@@ -733,9 +776,9 @@ impl Syncer {
                 return Ok(());
             };
             let same = |h: u32| {
-                chain.get(h).is_some_and(|hd| {
-                    hd.hash().as_slice() == v.blocks[(h - start) as usize].block.hash.as_slice()
-                })
+                chain
+                    .get(h)
+                    .is_some_and(|hd| hd.hash() == v.blocks[(h - start) as usize].block.hash())
             };
             if same(tip) {
                 return Ok(());
@@ -799,7 +842,7 @@ impl Syncer {
             Err(e) => {
                 if src == "data dir" {
                     // its blocks were built on it: drop the whole file
-                    self.disk.clear();
+                    self.disk.blocks.clear();
                     if let Some(bf) = self.block_file.as_mut()
                         && let Err(e) = bf.clear()
                     {
@@ -861,14 +904,12 @@ impl Syncer {
             let chain = self.chain.as_ref().unwrap();
             match self.marks.iter().rev().find(|m| m.height() + 1 >= es) {
                 Some(mark) if v.start_tree.is_some() => {
-                    let leaves: Vec<(u32, &BlockHeader, &CompactBlock, TreeRoots)> = (es..=tip)
-                        .map(|x| {
-                            let b = &v.blocks[(x - start) as usize];
-                            (x, chain.get(x).unwrap(), &*b.block, b.roots)
-                        })
-                        .collect();
+                    let leaves = (es..tip + 1).map(|x| {
+                        let b = &v.blocks[(x - start) as usize];
+                        (x, chain.get(x).unwrap(), b.block.open(), b.roots)
+                    });
                     let from = mark.height();
-                    EpochHistory::restore(es, mark, &leaves)
+                    EpochHistory::restore(es, mark, leaves)
                         .map(|h| (h, from, tip))
                         .map_err(|e| e.to_string())
                 }
@@ -894,7 +935,7 @@ impl Syncer {
                     // them, fail the next check, and upstream would be blamed. Start over.
                     self.shared.v.write().unwrap().truncate(start - 1);
                     self.shared.v.write().unwrap().start_tree = None;
-                    self.disk.clear();
+                    self.disk.blocks.clear();
                     self.disk_witness.clear();
                     if let Some(bf) = self.block_file.as_mut()
                         && let Err(e) = bf.clear()
@@ -937,15 +978,19 @@ impl Syncer {
                 marks = vec![h.mark()];
             }
             let branch = branch_id_at(height);
-            let mut refs: Vec<(u32, &BlockHeader, &CompactBlock)> = Vec::new();
-            while i < v.blocks.len() && refs.len() < 1000 {
+            let mut open: Vec<(u32, CompactBlock)> = Vec::new();
+            while i < v.blocks.len() && open.len() < 1000 {
                 let x = self.start + i as u32;
                 if branch_id_at(x) != branch {
                     break;
                 }
-                refs.push((x, chain.get(x).unwrap(), &*v.blocks[i].block));
+                open.push((x, v.blocks[i].block.open()));
                 i += 1;
             }
+            let refs: Vec<(u32, &BlockHeader, &CompactBlock)> = open
+                .iter()
+                .map(|(x, cb)| (*x, chain.get(*x).unwrap(), cb))
+                .collect();
             let (res, err) = h.append_many(&refs, verify_threads());
             if let Some(e) = err {
                 let at = refs.get(res.len()).map_or(height, |r| r.0);
@@ -977,7 +1022,7 @@ impl Syncer {
             if b.full_checked {
                 return Ok(Ok(())); // by its witness from the data dir
             }
-            b.block.clone()
+            b.block.open()
         };
         let header = self
             .chain
@@ -1188,7 +1233,7 @@ impl Syncer {
     /// the newest header, whichever is lower.
     /// Blocks read from the block file come first and get exactly the same checks.
     fn fetch_blocks(&mut self) -> Result<(), SyncError> {
-        if !self.disk.is_empty() {
+        if !self.disk.blocks.is_empty() {
             self.store_from_disk()?;
         }
         let mut client = self.client.clone();
@@ -1294,7 +1339,7 @@ impl Syncer {
                     }
                 }
                 t.download += t0.elapsed();
-                self.store_queue(&mut h, end, &mut queue, Source::Upstream, &mut t)
+                self.store_queue(&mut h, end, &mut queue, &[], Source::Upstream, &mut t)
                     .map_err(|s| match s {
                         StoreStop::Rejected(m) => rejected(m),
                         StoreStop::Other(e) => e,
@@ -1343,13 +1388,13 @@ impl Syncer {
                 .unwrap()
                 .store_tip()
                 .map_or(self.start, |t| t + 1);
-            let Some(first) = self.disk.front() else {
+            let Some(first) = self.disk.blocks.front() else {
                 break;
             };
-            if first.height != next as u64 {
+            if first.open().height != next as u64 {
                 // the queue no longer continues the stored blocks (a reorg or a failed check
                 // dropped some); the rest comes from upstream
-                self.disk.clear();
+                self.disk.blocks.clear();
                 self.disk_witness.clear();
                 break;
             }
@@ -1360,16 +1405,17 @@ impl Syncer {
                 .unwrap()
                 .tip_height()
                 .saturating_sub(next);
-            let take = self.disk.len().min(1_000).min(room as usize);
+            let take = self.disk.blocks.len().min(1_000).min(room as usize);
             if take == 0 {
-                self.disk.clear();
+                self.disk.blocks.clear();
                 self.disk_witness.clear();
                 break;
             }
-            let mut piece: VecDeque<CompactBlock> = self.disk.drain(..take).collect();
+            let (packed, mut piece) = self.disk.next(take, (room as usize - take).min(1_000));
             let end = next + take as u32 - 1;
             let mut h = next;
-            let r = self.store_queue(&mut h, end, &mut piece, Source::Disk, &mut t);
+            let r = self.store_queue(&mut h, end, &mut piece, &packed, Source::Disk, &mut t);
+            self.disk.stored((h - next) as usize);
             self.disk_progress.0 += (h - next) as u64;
             match r {
                 Ok(()) => {}
@@ -1380,14 +1426,11 @@ impl Syncer {
                     )));
                 }
                 Err(StoreStop::Other(m)) => {
-                    // try the rest again next round
-                    while let Some(b) = piece.pop_back() {
-                        self.disk.push_front(b);
-                    }
+                    // the rest is tried again next round
                     return Err(m);
                 }
             }
-            if t.blocks >= 20_000 || (self.disk.is_empty() && t.blocks >= 1_000) {
+            if t.blocks >= 20_000 || (self.disk.blocks.is_empty() && t.blocks >= 1_000) {
                 eprintln!(
                     "[store] checked again up to {}: {} blocks from the data dir, block checks {:.1} s, trees and history {:.1} s",
                     h - 1,
@@ -1411,7 +1454,7 @@ impl Syncer {
                 }
             );
         }
-        if self.disk.is_empty() {
+        if self.disk.blocks.is_empty() {
             self.disk_witness = HashMap::new();
         }
         Ok(())
@@ -1420,12 +1463,14 @@ impl Syncer {
     /// Checks the blocks in `queue` against their headers (heights `*h..=end`), appends them
     /// to the note trees and the history, and stores them. Stops at the first block that fails;
     /// the blocks before it are stored and `*h` is left at the failing height. Blocks still in
-    /// `queue` afterwards were not stored.
+    /// `queue` afterwards were not stored. `packed`: the blocks of `queue` as they are kept, if
+    /// they already are.
     fn store_queue(
         &mut self,
         h: &mut u32,
         end: u32,
         queue: &mut VecDeque<CompactBlock>,
+        packed: &[Arc<PackedBlock>],
         src: Source,
         t: &mut Timing,
     ) -> Result<(), StoreStop> {
@@ -1434,6 +1479,7 @@ impl Syncer {
             Source::Disk => format!("more data dir blocks than heights ({h}..={end})"),
         };
         let mut batch = Vec::with_capacity(queue.len());
+        let mut packed = packed.iter();
         let mut failure = None;
         let mut tree_suspect = false;
         while !queue.is_empty() && failure.is_none() {
@@ -1447,8 +1493,8 @@ impl Syncer {
                 // the ending epoch's history, and only then start the next epoch.
                 {
                     let mut v = self.shared.v.write().unwrap();
-                    for b in batch.drain(..) {
-                        v.push(b);
+                    for (b, cb) in batch.drain(..) {
+                        v.push(b, &cb);
                     }
                 }
                 self.check_commitments().map_err(StoreStop::Other)?;
@@ -1527,14 +1573,18 @@ impl Syncer {
                         }
                         ok
                     });
-                batch.push(StoredBlock {
-                    block: Arc::new(cb),
+                let block = packed.next().cloned().unwrap_or_else(|| {
+                    Arc::new(PackedBlock::new(&cb).expect("the hash was compared"))
+                });
+                let b = StoredBlock {
+                    block,
                     txids,
                     roots: r.roots,
                     sizes: (r.sizes.0 as u32, r.sizes.1 as u32, r.sizes.2 as u32),
                     full_checked: by_witness,
                     subtrees: r.completed,
-                });
+                };
+                batch.push((b, cb));
                 t.blocks += 1;
                 *h = x + 1;
             }
@@ -1551,8 +1601,8 @@ impl Syncer {
         }
         {
             let mut v = self.shared.v.write().unwrap();
-            for b in batch {
-                v.push(b);
+            for (b, cb) in batch {
+                v.push(b, &cb);
             }
         }
         if let Some(f) = failure {
@@ -1565,7 +1615,7 @@ impl Syncer {
                     v.start_rejections += 1;
                 }
                 self.marks.clear();
-                self.disk.clear();
+                self.disk.blocks.clear();
                 self.disk_witness.clear();
                 if let Some(bf) = self.block_file.as_mut()
                     && let Err(e) = bf.clear()
@@ -2025,5 +2075,41 @@ mod tests {
         // nothing checked
         assert!(!caught_up(true, true, None, None, 100, None));
         assert!(!caught_up(true, true, top, None, 100, None));
+    }
+
+    /// Blocks from disk come piece by piece and stay queued until they are stored, also when only
+    /// a part of a piece was.
+    #[test]
+    fn blocks_from_disk_stay_queued_until_they_are_stored() {
+        use super::{DiskBlocks, PackedBlock};
+        use zwitness_core::compact::CompactBlock;
+        let block = |h: u64| CompactBlock {
+            height: h,
+            hash: vec![h as u8; 32],
+            ..Default::default()
+        };
+        let packed = (0..12).map(|h| Arc::new(PackedBlock::new(&block(h)).unwrap()));
+        let mut disk = DiskBlocks {
+            blocks: packed.collect(),
+            ahead: None,
+        };
+        // asked for, blocks that come, blocks opened ahead, stored of them
+        for (n, then, comes, ahead, stored) in [
+            (4, 4, 0..4, 4..8, 4),
+            (4, 4, 4..8, 8..12, 1),
+            (4, 1, 5..9, 9..10, 4),
+            (3, 0, 9..12, 0..0, 3),
+            (1, 1, 0..0, 0..0, 0),
+        ] {
+            let (packed, open) = disk.next(n, then);
+            assert_eq!(open, comes.clone().map(block).collect::<Vec<_>>());
+            assert!(packed.iter().map(|b| b.open()).eq(comes.map(block)));
+            let a = disk.ahead.as_ref().map_or(&[][..], |a| &a.0);
+            assert!(a.iter().map(|b| b.open()).eq(ahead.map(block)));
+            disk.stored(stored);
+        }
+        // everything was dropped meanwhile
+        disk.stored(5);
+        assert!(disk.blocks.is_empty());
     }
 }

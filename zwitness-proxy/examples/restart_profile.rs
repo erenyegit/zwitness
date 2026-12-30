@@ -64,7 +64,7 @@ fn main() {
         .load()
         .unwrap()
         .expect("block file");
-    let blocks = l.blocks;
+    let blocks: Vec<CompactBlock> = l.blocks.iter().map(|b| b.open()).collect();
     println!(
         "blocks: {} read in {:.1} s",
         blocks.len(),

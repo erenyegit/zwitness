@@ -24,8 +24,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::limits::{Check, Client};
 use crate::state::{
-    FullCheckError, Shared, ensure_full_checked_at, ensure_full_checked_ordered, needs_full_check,
-    no_place, servable,
+    FullCheckError, Shared, StoredBlock, ensure_full_checked_at, ensure_full_checked_ordered,
+    needs_full_check, no_place, servable,
 };
 
 /// Stops a check when the request it belongs to is dropped: the wallet went away.
@@ -406,7 +406,7 @@ impl ProxyService {
             let v = self.shared.v.read().unwrap();
             since.ok_or_else(RangeEnd::changed)?.still_there(&v)?;
             let b = v.served(at).ok_or_else(RangeEnd::changed)?;
-            Ok::<_, Status>((b.block.hash.clone(), v.checked_tip.unwrap_or(at)))
+            Ok::<_, Status>((b.block.hash(), v.checked_tip.unwrap_or(at)))
         };
         match ours() {
             Err(changed) => return changed,
@@ -615,6 +615,7 @@ impl ProxyService {
         let full = self.shared.cfg.full_block_check;
         let changed = || (None, RangeEnd::changed());
         let v = self.shared.v.read().unwrap();
+        let mut open = LastOpen::default();
         for u in list {
             let h = u.height as u32;
             let txid: [u8; 32] = u
@@ -633,14 +634,8 @@ impl ProxyService {
             if full && !b.full_checked {
                 return Err(changed());
             }
-            let tx = b
-                .block
-                .vtx
-                .iter()
-                .zip(&b.txids)
-                .find(|(_, id)| **id == txid)
-                .unwrap()
-                .0;
+            let k = b.txids.iter().position(|id| *id == txid).unwrap();
+            let tx = &open.at(h, b).vtx[k];
             let out = usize::try_from(u.index).ok().and_then(|i| tx.vout.get(i));
             let ok =
                 out.is_some_and(|o| o.value as i64 == u.value_zat && o.script_pub_key == u.script);
@@ -671,6 +666,20 @@ impl ProxyService {
             }
         }
         Ok(())
+    }
+}
+
+/// Keeps the last block it opened open, for a look at many transactions: neighbours in the same
+/// block open it once.
+#[derive(Default)]
+struct LastOpen(Option<(u32, CompactBlock)>);
+
+impl LastOpen {
+    fn at(&mut self, h: u32, b: &StoredBlock) -> &CompactBlock {
+        if self.0.as_ref().is_none_or(|(at, _)| *at != h) {
+            self.0 = Some((h, b.block.open()));
+        }
+        &self.0.as_ref().unwrap().1
     }
 }
 
@@ -715,7 +724,7 @@ fn utxo_addresses_supported(addresses: &[String]) -> Result<(), Status> {
 /// what upstream left out.
 struct RangeEnd {
     height: u32,
-    hash: Vec<u8>,
+    hash: [u8; 32],
 }
 
 impl RangeEnd {
@@ -723,13 +732,13 @@ impl RangeEnd {
         let b = v.served(height).ok_or_else(Self::changed)?;
         Ok(RangeEnd {
             height,
-            hash: b.block.hash.clone(),
+            hash: b.block.hash(),
         })
     }
 
     fn still_there(&self, v: &crate::state::Verified) -> Result<(), Status> {
         match v.served(self.height) {
-            Some(b) if b.block.hash == self.hash => Ok(()),
+            Some(b) if b.block.hash() == self.hash => Ok(()),
             _ => Err(Self::changed()),
         }
     }
@@ -1171,7 +1180,7 @@ impl CompactTxStreamer for ProxyService {
                     Status::unavailable("verified blocks changed meanwhile (reorg); try again")
                 })?;
                 for r in &b.subtrees[idx] {
-                    let mut hash = b.block.hash.clone();
+                    let mut hash = b.block.hash().to_vec();
                     hash.reverse(); // lightwalletd sends this hash in display order
                     all.push(SubtreeRoot {
                         root_hash: r.to_vec(),
@@ -1392,20 +1401,15 @@ impl ProxyService {
             || Status::unavailable("verified blocks changed meanwhile (reorg); try again");
         {
             let v = self.shared.v.read().unwrap();
+            let mut open = LastOpen::default();
             for ((t, i), ph) in prevouts.iter().zip(&at) {
                 let Some(ph) = ph else { continue };
                 let b = v.served(*ph).ok_or_else(changed)?;
                 if full && !b.full_checked {
                     return Err(changed());
                 }
-                let tx = b
-                    .block
-                    .vtx
-                    .iter()
-                    .zip(&b.txids)
-                    .find(|(_, id)| *id == t)
-                    .ok_or_else(changed)?
-                    .0;
+                let k = b.txids.iter().position(|id| id == t);
+                let tx = &open.at(*ph, b).vtx[k.ok_or_else(changed)?];
                 let paid = usize::try_from(*i)
                     .ok()
                     .and_then(|i| tx.vout.get(i))
@@ -1431,7 +1435,36 @@ impl ProxyService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::PackedBlock;
     use zwitness_core::fullblock::parse_full_block;
+
+    /// The block kept open belongs to the height that is asked for, in any order.
+    #[test]
+    fn the_open_block_is_the_one_asked_for() {
+        let stored = |h: u64| StoredBlock {
+            block: Arc::new(
+                PackedBlock::new(&CompactBlock {
+                    height: h,
+                    hash: vec![h as u8; 32],
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+            txids: vec![],
+            roots: zwitness_core::history::TreeRoots {
+                sapling: [0; 32],
+                orchard: [0; 32],
+                ironwood: [0; 32],
+            },
+            sizes: (0, 0, 0),
+            full_checked: false,
+            subtrees: Default::default(),
+        };
+        let mut open = LastOpen::default();
+        for h in [5, 5, 6, 5, 7, 7] {
+            assert_eq!(open.at(h, &stored(h as u64)).height, h as u64);
+        }
+    }
 
     /// The blocks go away between the check of a transaction and the look at what it spends: its
     /// outputs are missing then because of that, not because they are older than the range.
@@ -1456,7 +1489,7 @@ mod tests {
         let me = ProxyService::new(Shared::new(cfg), CompactTxStreamerClient::new(up));
         let end = RangeEnd {
             height: h,
-            hash: vec![7; 32],
+            hash: [7; 32],
         };
         let e = me.involves(None, &raw, h, b"none", "t1", &end).await;
         assert_eq!(e.unwrap_err().code(), tonic::Code::Unavailable);
