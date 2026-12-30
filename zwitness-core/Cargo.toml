@@ -17,10 +17,16 @@ zcash_primitives = "0.32.1"
 zcash_protocol = "0.12.1"
 zcash_history = "0.6.0"
 sapling = { package = "sapling-crypto", version = "0.10.1" }
-orchard = "0.17"
+# The lookup tables (3.5 MB, made at the first hash) make each Merkle hash of the Orchard and Ironwood
+# trees about twice as fast. Orchard advises against them where secret keys are used; here are none.
+orchard = { version = "0.17", features = ["runtime-precomputation"] }
 incrementalmerkletree = "0.9"
 primitive-types = { version = "0.12", default-features = false }
 sha2 = "0.10"
 blake2b_simd = "1"
 prost = "0.14"
 hex = "0.4"
+
+[dev-dependencies]
+pasta_curves = "0.6"
+sinsemilla = "0.2.1"

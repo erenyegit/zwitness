@@ -5,16 +5,19 @@ There are three versions in this file, the newest first. The parts about the old
 were written for those versions; only their headings were changed later.
 
 PART 0: THIS VERSION (health report, limits on checks, UTXO requests, rejected blocks, address
-histories, answers from another branch, shared last pieces, header turns, first question), 2026-12-30
+histories, answers from another branch, shared last pieces, header turns, first question, lookup
+tables), 2026-12-30
 
 Source, as git object ids (compare with: git ls-tree HEAD)
-  zwitness-core    dec17ddd0019a313d7e59ab43b0a10f529a2805a
+  zwitness-core    584f74f956273ad80dfed0b3865925741851efc0
   zwitness-p2p     e9d404a566e1aa85497738ba80249f3bb11da9a6
   zwitness-proxy   7ca42d00f6dae695e9589d481b01093ef4fcd243
   tools            48b4174207b03ac52da54571379d2a23de6143a0
-  Cargo.lock       866365207882be241bfa0f8da6c4f4f689d0a1cc
+  Cargo.lock       8b2bf39fa89cbb716a52312fbcffc8af7d03d6ff
   .github          35d6b92d61fcb8c9d3fa0dc164d6973aeeaad6fd
 Each result below names what it was made with if that is an earlier version:
+  ed2522e   the version before the lookup tables; its program
+            625b9405c14e77d6cf6992eade9e5f11829ad238815d24d6f96db6b0c40c5192
   0cd8c79   the version before a round waited for a search that had begun before it
   e59c448   the version before the first question for headers stopped waiting; its program
             6756d7a1dba39b2c7aa8a4cfe30e7f6da47ad3da7b174273a6a597b398dbdb0a
@@ -45,11 +48,11 @@ and one that only tests are built with (history::inside_epoch), and zwitness-p2p
 peer had more headers and how long its answers took.
 
 Tests and checks
-- 198 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
+- 199 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
   clippy with -D warnings (1.100.1 and 1.91.0) and doc with -D warnings gave no warnings.
 - The steps of .github/workflows/checks.yml were run on the machine above from a clean clone with
   empty Rust and cargo directories, without network after the download step, and passed. That was
-  before forty-five tests were added and nine changed. This is not a run on GitHub: those are shown there, at
+  before forty-six tests were added and nine changed. This is not a run on GitHub: those are shown there, at
   the commit and the pull request, and are not repeated here.
 - [04803c5, not repeated] 16 trials in which one rule of the health report and of the limits was removed
   or changed on purpose: a test failed in each. At first one was missed (turns given in order of
@@ -60,7 +63,7 @@ Tests and checks
   a test was added.
 - [9dbbdc1] The tests of that version were repeated 4 times on two processor cores: no failure.
 
-What this version costs, source of commit ed2522e [one run on mainnet, 2026-12-30]
+What ed2522e costs [one run on mainnet, 2026-12-30]
 A new data directory from NU7 and new, empty wallets: zcash-devtool 952200c3, view-only, birthday
 3,543,405, server zec.rocks, peers from the DNS seeders. The program had counters added for this, 1.97.1,
 --release --locked, 3cb2979b5d42a62b4291883510e3e38cbfb08f5faf287fd0c980b66262a3668c; what it does was not
@@ -169,6 +172,50 @@ The machine was less busy than for the table above, so the two tables are not to
 wallet, to see that it works; it says nothing about the gain: ready after 62 s, wallet synced to 3,729,741
 in 44 s. At height 3,729,745 the wallet and one synced directly had 44,746 equal block rows, 204 equal
 checkpoints in each pool and the same roots (tools/wallet_gate.py).
+
+Lookup tables for the Merkle hash [recorded data, 2026-12-30]
+After every block that changed a pool, the root of its tree is computed: 32 hashes for each of about 74,000
+Orchard and Ironwood roots in 187,709 blocks. That is needed, because nothing read from disk is trusted. The
+hash, Sinsemilla, doubles a point for each of the 52 words of its message. orchard 0.17.0 has tables that make
+these doublings unnecessary (feature runtime-precomputation, sinsemilla 0.2.1), and leaves them off. They
+are on now. What is checked, the data on disk and what is asked from others did not change. orchard warns
+that incoming viewing keys would be derived with table reads at secret places. The tables also serve note
+commitments; zwitness computes neither, has no viewing or spending keys, and hashes only public tree nodes.
+Read in the sources of orchard 0.17.0 (commit 5fa324e3, README and CHANGELOG) and sinsemilla 0.2.1 (commit
+24a7c5ab). A program that uses zwitness-core gets the tables too; see the start of zwitness-core/src/lib.rs.
+Restarts on one copy of a data directory, 187,709 blocks, 187,710 headers; a peer on the same machine that
+has no newer header; no server, so none is asked. 5 restarts each, in turn; number and aims were set before.
+Seconds until blocks are given out, median (least to most):
+                          ed2522e                   with tables
+  time                    62.9 (49.5 to 88.7)       42.8 (29.3 to 47.4)
+    trees and history     51.3 (38.3 to 73.9)       29.7 (18.6 to 32.5)
+  CPU time                341 (276 to 440)          180 (130 to 194)
+  highest memory          1,816 MB in all 5         1,845 MB (1,845 to 1,846)
+  memory afterwards       1,606 MB in all 5         1,645 MB in all 5
+  received                0.15 MB                   0.15 MB
+Nothing was written to disk, and the data files stayed the same. The aims were: time at least 25 % lower
+(32 %), every run faster than the fastest one before (47.4 against 49.5 s), less CPU time, and at most 10 MB
+more memory. The last one was missed: 29 MB more at the highest point, 39 MB more afterwards. Counters of the
+allocator show 1,541 MB and 1,544 MB in use at the end, so the program itself needs about 3 MB more, the size
+of the tables. With glibc told to place large blocks always in the same way (MALLOC_MMAP_THRESHOLD_), the
+two versions had 1,835 and 1,834 MB, and 1,634 MB both afterwards, one run each. That only looks for the
+cause; what a user sees by default is the table above. The aim stays missed: the 29 MB and 39 MB were
+accepted in exchange for the shorter restart, after the result was known. Three restarts of ed2522e on
+mainnet had 1,819 to 1,848 MB. Making the tables before any thread starts changed nothing. The version with
+tables was not measured on mainnet.
+Results: both versions gave the same roots, sizes, finished subtrees and history roots for every block, byte
+for byte. A new test compares 480 hashes with the definition in the specification, computed without tables,
+one at a time and in batches; it does not compile when the tables are off.
+First preparation with 15,096 recorded blocks and eight local peers, 5 runs each, in turn: trees and history
+4.4 s (3.1 to 8.1) before, 2.9 s (2.5 to 3.4) with tables; the whole preparation 17.5 s (15.8 to 20.5) and
+19.1 s (17.4 to 27.7). Headers and compact blocks take most of it, so no gain can be seen in the whole. A
+wallet got all 15,095 blocks from both without an error, for 323 MB from peers each time.
+The first comparison was stopped after four finished runs and does not count (before 106.8 and 114.2 s, with
+tables 98.9 and 89.9 s): its stand-in server never answered, and each restart waited about 40 s for it. Three
+single trials ended without a result, because the peer lacked a block or the server was closed from the start. The machine
+also ran a Zcash node and, now and then, tests of another project. These are not times on mainnet.
+Tried and dropped: hashing the same level of 32 trees together. Without tables it took 43.0 s instead of
+34.2 s for all blocks, with tables 20.8 s instead of 18.7 s, one run each.
 
 The first question for headers [recorded data, and four short looks at mainnet]
 In e59c448 a round asked nobody before every connection attempt of its search had ended, so one silent

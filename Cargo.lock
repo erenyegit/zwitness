@@ -1763,6 +1763,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae8be47763e68830322a21f6f79ed3f69910f7613d190844f054425c5740615d"
 dependencies = [
  "group",
+ "once_cell",
  "pasta_curves",
  "subtle",
 ]
@@ -2508,10 +2509,12 @@ dependencies = [
  "hex",
  "incrementalmerkletree",
  "orchard",
+ "pasta_curves",
  "primitive-types",
  "prost",
  "sapling-crypto",
  "sha2 0.10.9",
+ "sinsemilla",
  "zcash_address",
  "zcash_history",
  "zcash_primitives",
