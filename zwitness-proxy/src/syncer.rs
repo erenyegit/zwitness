@@ -24,6 +24,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -237,16 +238,23 @@ impl Syncer {
     }
 
     /// Runs rounds forever (call from a plain thread, not from the async runtime).
-    pub fn run(mut self) {
+    pub fn run(self) {
+        self.run_until(Arc::default());
+    }
+
+    /// [`Self::run`] until `stop` is set, which is looked at between rounds. For tests: many of
+    /// them share one process.
+    #[doc(hidden)]
+    pub fn run_until(mut self, stop: Arc<AtomicBool>) {
         // idle P2P connections must answer pings within 20 s, also during long verification work
-        let shared = self.shared.clone();
+        let (shared, end) = (self.shared.clone(), stop.clone());
         thread::spawn(move || {
-            loop {
+            while !end.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_secs(5));
                 shared.peers.keepalive();
             }
         });
-        loop {
+        while !stop.load(Ordering::Relaxed) {
             if let Err(e) = self.round() {
                 eprintln!("[sync] {}", e.msg);
                 self.shared.v.write().unwrap().last_error = Some(e.msg);

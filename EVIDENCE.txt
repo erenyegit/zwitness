@@ -10,7 +10,7 @@ histories, answers from another branch, shared last pieces), 2026-12-30
 Source, as git object ids (compare with: git ls-tree HEAD)
   zwitness-core    382d9478bd2fa6e589e23d90e1027eac41520dc6
   zwitness-p2p     7e4364102b38740978dc37c03f8cac703e0dae14
-  zwitness-proxy   43b7126b58c75a1ba805106b672384190d6d3e8c
+  zwitness-proxy   73284ff8eca158a4ba0a4e88091a0934561ae37c
   tools            48b4174207b03ac52da54571379d2a23de6143a0
   Cargo.lock       866365207882be241bfa0f8da6c4f4f689d0a1cc
   .github          35d6b92d61fcb8c9d3fa0dc164d6973aeeaad6fd
@@ -144,6 +144,9 @@ that goes on after the wallet left. The program did these right; a test was adde
 fail now.
 Seen on the way: with a limit of 1,024 open files the tests can fail with "Too many open files" on a busy
 machine; that happened once. They were seen to use up to 838, and up to 822 before this change.
+The cause was that nothing ended the syncers and fake peers of a finished test. In one run of the end-to-end
+tests, 12 at a time, 784 files were open after 72 tests; now that they end with their test it was 254, and
+never more than 273 when looked at after every sixth test (one run).
 
 UTXO requests for addresses that are not supported [test]
 In commit 0576b86 and before, such a request went to the server, and only the answer was looked at. With
