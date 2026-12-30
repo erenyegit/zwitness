@@ -9,7 +9,8 @@ RESOURCES
   fewer when fewer peers are connected. These numbers are first values, not tuned ones, and there is
   no option for them yet.
 - There is no limit on memory. The limits above are on work, not on bytes, and the blocks in a piece
-  can be large. The highest values seen in two first syncs with one wallet were 1.87 and 2.06 GB.
+  can be large. The highest values seen in four first syncs with one wallet were 1.76 to 2.06 GB, and
+  1.84 GB after a restart.
   They are observations, not bounds: other runs can need more.
 - Not limited: requests that need no check, connections, the amount of data served, and how long a
   request that has a place waits for its turns.
@@ -17,10 +18,10 @@ RESOURCES
   connections counts once for each, so two greedy connections can take every place.
 - A check ends when its wallet leaves, but only after the answers to the block requests already sent:
   at most two per peer, of up to 16 blocks each.
-- The last pieces of a range are fetched from two peers, so that a slow one does not hold them up. When
-  one copy has passed the check, the other peer is asked for no more of it, but what it was already
-  asked for is still received. That data is not used and not looked at, so a bad block in it goes
-  unnoticed. The request ends only when it has arrived.
+- The last pieces of a range are fetched from two peers, so that a slow one does not hold them up. They
+  begin at opposite ends, and neither is asked for a block that the other one has sent. What both were
+  already asked for still arrives twice. The second copy is not used and not looked at, so a bad block
+  in it goes unnoticed. The request ends only when it has arrived.
 
 HEALTH REPORT (--health)
 - "working" means that no known sign of trouble is present. It does not mean that the header tip is

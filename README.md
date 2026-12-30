@@ -52,11 +52,15 @@ SCOPE.txt also describes each check and lists which wallet requests are supporte
   a full node.
 - Developers who work on wallets or lightwalletd, or study how the two interact.
 
-Two wallets have been tried so far: `zcash-devtool`, a command-line wallet, and once the
-Linux app of Zkool v6.42.0, with an empty wallet. Zkool synced and recovered when zwitness
-was stopped, but its post-quantum addresses do not work through zwitness:
-[PILOT.txt](PILOT.txt). Another wallet must at least let you choose the server address, but
-that alone does not make it compatible: zwitness does not support every lightwalletd call.
+Two wallets have been tried so far, both empty:
+
+- `zcash-devtool`, a command-line wallet, in all the sync tests.
+- Zkool v6.42.0: first only its sync engine, in a small test program, and then once the real
+  Linux app. The app synced and recovered when zwitness was stopped, but its post-quantum
+  addresses do not work through zwitness. [PILOT.txt](PILOT.txt) has the details.
+
+Another wallet must at least let you choose the server address, but that alone does not make
+it compatible: zwitness does not support every lightwalletd call.
 
 ## Quick start
 
@@ -76,7 +80,7 @@ cargo +1.97.1 build --release --locked -p zwitness-proxy
 ```
 
 By default zwitness uses the server `https://zec.rocks:443` and listens on
-`127.0.0.1:9067`. The first start took about three minutes in one test. After each start,
+`127.0.0.1:9067`. The first start took three to four minutes in two tests. After each start,
 requests that need the newest block return `UNAVAILABLE` until zwitness has caught up.
 
 Then, in another terminal, sync an existing `zcash-devtool` wallet through it:
@@ -99,6 +103,8 @@ some wallets round it down, see [SCOPE.txt](SCOPE.txt).
   omit transactions from address queries or stop supplying new blocks. A wallet can
   then miss a payment or display a stale or incorrect balance. An output reported as
   unspent may already be spent.
+- **Not supported:** post-quantum addresses (`tu1...`), transactions that still wait in the
+  mempool, and the server's balance call for transparent addresses.
 - **Peers.** It needs at least one connected peer that follows the real network.
 - **Privacy.** It does not add any. The server still sees transaction lookups, transparent
   addresses and the transactions you send.
@@ -113,23 +119,37 @@ See [SCOPE.txt](SCOPE.txt) and [LIMITS.txt](LIMITS.txt) for the full picture.
 
 ## What it costs
 
-The extra checks take time, bandwidth and memory. This is one first sync of about 179,000
-blocks:
+The extra checks take time, bandwidth and memory. This is one run on mainnet with an empty
+wallet, from NU7 activation (height 3,543,405), about 186,000 blocks:
 
-| | With zwitness | Directly |
-|---|---:|---:|
-| zwitness preparation | 165 s | – |
-| Wallet sync | 219 s | 47 s |
-| Data received | 4.4 GB | 0.15 GB |
+| | Time | zwitness downloads | zwitness sends to the wallet |
+|---|---:|---:|---:|
+| First start, before a wallet can sync | 175 s | 0.50 GB | – |
+| First wallet sync | 175 s | 3.44 GB | 0.14 GB |
+| Another new wallet, same blocks | 107 s | under 1 MB | 0.14 GB |
+| Following the chain, per sync | 0.4 to 0.7 s | 0.24 MB for 13 blocks | 0.6 MB in 4 syncs |
+| Restart with stored data | 57 to 113 s | under 1 MB | – |
 
-zwitness used up to 1.9 GB of memory and stored 534 MB. The wallet can start syncing once
-the preparation is done, so the two times add up.
+For comparison, the same wallet synced directly with the server in 89 s and received 0.15 GB.
 
-This was a single run on 2026-12-27, before the project was renamed to zwitness. The two
-syncs ran one after the other, not under identical conditions, so read the numbers as an
-example and not as a benchmark. In the comparison that followed, the block records in both
-wallets were the same, and so were the note tree roots that were compared.
-[EVIDENCE.txt](EVIDENCE.txt) has the details and the test results.
+- **The first two rows add up.** The wallet can start once the preparation is done. Later
+  wallets reuse the checks, but the blocks still travel from zwitness to the wallet. If
+  zwitness runs on another machine, that is network traffic too.
+- **Processor time** is not the time you wait, because several cores work at once: 387 s for
+  the preparation, 110 s for the first wallet sync and 250 to 470 s for a restart.
+- **Memory and disk.** zwitness used up to 1.84 GB in this run and 2.02 GB in the one before,
+  and stored 555 MB. These are observations, not limits.
+
+The run was made on 2026-12-30 with the program of commit 62dfd4e. The restart times are from
+ten starts of this version and the one before it. A first sync depends mostly on the peers: a
+day earlier the previous version took 252 s and 275 s for the first two rows.
+
+Since commit 62dfd4e two peers share the last pieces of a range instead of both sending them.
+With recorded blocks on one machine, 15,000 blocks with many large ones took 28 s instead of
+57 s, and 10,000 mostly small ones 7.0 s instead of 7.4 s. The two versions were not compared
+side by side on mainnet. The preparation and restarts did not change.
+
+[EVIDENCE.txt](EVIDENCE.txt) has all runs, how they were made and the test results.
 
 ## Layout
 

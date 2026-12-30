@@ -70,8 +70,8 @@ developers can use to check chain data on their own. Order and dates can change.
                verified blocks to zcash_client_backend's scan_cached_blocks
 
 8. CHEAPER VERIFICATION (research only)
-   Today most of the traffic is full blocks from peers: in the measured first sync 3.93 GB passed the
-   network during the wallet's sync, for about 179,000 blocks.
+   Today most of the traffic is full blocks from peers: in the latest measured first sync zwitness got
+   3.44 GB during the wallet's sync, for about 186,000 blocks.
    a. Unchanged lightwalletd. A compact block does not carry what is needed to rebuild a transaction
       id, so the full block has to come from somewhere once. After that the digests kept on disk are
       enough. Skipping blocks would mean less checking, not cheaper checking.

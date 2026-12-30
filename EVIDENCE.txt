@@ -119,6 +119,23 @@ wallet synced to 3,729,398 in 44 s (12 s directly), 611 MB from peers, at most t
 checks. For each full request of 10,000 blocks, 32 to 53 blocks came a second time; in the run above,
 with more peers, it was 192 to 384. At height 3,729,400 the wallet and one synced directly had 44,401 equal
 block rows, 202 equal checkpoints in each pool and the same roots (tools/wallet_gate.py).
+A second run from NU7, 2026-12-30, with the new program as measured above: a new data directory and a new,
+empty wallet, the same way as the run of 1f4d508 above, one run of each step. The program had no counters
+added.
+  preparation            175 s, 387 s of CPU, 277 MB from peers and 222 MB from the server
+  first wallet sync      175 s for 186,134 blocks up to 3,729,538, 110 s of CPU for zwitness, 3,442 MB from
+                         peers, 144 MB passed on to the wallet
+  a new wallet later     107 s; 0.1 MB received, 144 MB passed on. The same wallet directly afterwards 89 s,
+                         148 MB received by the wallet
+  4 minutes at the tip   13 new blocks, 4 syncs of 0.4 to 0.7 s, 0.24 MB from peers, 0.6 MB passed on, 0.8 s
+                         of CPU
+  restart                113 s until ready, 472 s of CPU, 0.1 MB received
+  highest memory use     1.76 GB, and 1.84 GB after the restart; data directory 555 MB
+The peers were others than the day before (the fastest one sent 14,720 headers in 5 s, and 9,440 the day before), so the two
+runs do not show what the change gained. The restart was slower than the three of the day before. So the
+old and the new program were then restarted in turn, 3 times each, on one copy of the data: old 88, 85 and
+78 s, new 83, 76 and 68 s, 312 to 379 s of CPU. The machine was slower than the day before for both; the
+change did not slow down the restart.
 10 trials in which one of the rules was removed or changed: a test failed in each. At first two were
 missed: a full block of the peer that is not compared with its header, and no second peer at all. The
 first gap was there before this change. A test was extended for each. In a later review 3 more trials were
