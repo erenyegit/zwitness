@@ -10,7 +10,7 @@ histories, answers from another branch, shared last pieces), 2026-12-30
 Source, as git object ids (compare with: git ls-tree HEAD)
   zwitness-core    382d9478bd2fa6e589e23d90e1027eac41520dc6
   zwitness-p2p     7e4364102b38740978dc37c03f8cac703e0dae14
-  zwitness-proxy   d4987d5c393f87151e1eec1913fe153e7d351501
+  zwitness-proxy   43b7126b58c75a1ba805106b672384190d6d3e8c
   tools            48b4174207b03ac52da54571379d2a23de6143a0
   Cargo.lock       866365207882be241bfa0f8da6c4f4f689d0a1cc
   .github          35d6b92d61fcb8c9d3fa0dc164d6973aeeaad6fd
@@ -37,11 +37,11 @@ and one that only tests are built with (history::inside_epoch), and zwitness-p2p
 peer had more headers.
 
 Tests and checks
-- 181 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
+- 184 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
   clippy with -D warnings (1.100.1 and 1.91.0) and doc with -D warnings gave no warnings.
 - The steps of .github/workflows/checks.yml were run on the machine above from a clean clone with
   empty Rust and cargo directories, without network after the download step, and passed. That was
-  before twenty-eight tests were added and nine changed. This is not a run on GitHub: those are shown there,
+  before thirty-one tests were added and nine changed. This is not a run on GitHub: those are shown there,
   at the commit and the pull request, and are not repeated here.
 - [04803c5, not repeated] 16 trials in which one rule of the health report and of the limits was removed
   or changed on purpose: a test failed in each. At first one was missed (turns given in order of
@@ -61,7 +61,8 @@ not changed. Bytes are those of the TCP connections, TLS included, IP and TCP he
                          again from disk took 5.5 s, so nearly all of it is waiting for peers
     compact blocks       10 s, 221 MB from the server
     trees and history    62 s
-  first wallet sync      275 s, 169 s of CPU for zwitness, 3,865 MB received from peers
+  first wallet sync      275 s, 169 s of CPU for zwitness, 3,865 MB received from peers, 144 MB passed on
+                         to the wallet
     checks               231 s in 19 requests of 10,000 blocks; the wallet's own work is the rest
     not used             492 MB in 93 second copies of the last pieces of a range. The wallet's requests
                          waited 40 s for copies that were no longer needed
@@ -70,7 +71,9 @@ not changed. Bytes are those of the TCP connections, TLS included, IP and TCP he
                          12 of the 13 blocks fetched for the commitment check were fetched again for
                          the wallet, 0.12 MB
   a new wallet later     85, 81, 85 s; the same wallet directly 98, 93, 80 s, in turn. The first of the
-                         three ran next to another test
+                         three ran next to another test. zwitness received 0.1 to 0.2 MB and passed 144 MB
+                         on to the wallet; directly the wallet received 147 MB. If zwitness runs on another
+                         machine, those 144 MB cross the network too
   restart, 3 times       62.5, 58.2 and 57.0 s until ready, 247 to 286 s of CPU, 0.1 MB received
 The README's figures are from another version, day and range, and with other peers. The two runs do not
 show which version is faster.
@@ -107,17 +110,21 @@ other hashes and the same size of code.
 The highest memory use in the first line was 505 MB before and 331 MB now (medians). CPU time did not
 change clearly.
 These figures are for blocks that no wallet has asked for yet. They do not change the preparation, a
-restart or a wallet that asks for blocks checked before, and with real peers the gain will differ.
+restart or a wallet that asks for blocks checked before. They are not the gain of a whole first sync on
+mainnet: old and new were not compared there. The large gain in the first line is for large blocks.
 A first try only stopped the copy that was no longer needed: 353 MB instead of 396 MB, 35.5 s instead of
 40.0 s (medians of 3 runs each, first line). It was replaced.
 The new program on mainnet, one run from NU8 with a new data directory and a new wallet: ready after 45 s,
 wallet synced to 3,729,398 in 44 s (12 s directly), 611 MB from peers, at most three peers at a time in the
-checks. For each full request of 10,000 blocks 32 to 53 more blocks than needed came; in the run above,
+checks. For each full request of 10,000 blocks, 32 to 53 blocks came a second time; in the run above,
 with more peers, it was 192 to 384. At height 3,729,400 the wallet and one synced directly had 44,401 equal
 block rows, 202 equal checkpoints in each pool and the same roots (tools/wallet_gate.py).
 10 trials in which one of the rules was removed or changed: a test failed in each. At first two were
 missed: a full block of the peer that is not compared with its header, and no second peer at all. The
-first gap was there before this change. A test was extended for each.
+first gap was there before this change. A test was extended for each. In a later review 3 more trials were
+all missed: a second copy that replaces the checked block, blocks forgotten when a peer fails, and a fetch
+that goes on after the wallet left. The program did these right; a test was added for each, and the trials
+fail now.
 Seen on the way: with a limit of 1,024 open files the tests can fail with "Too many open files" on a busy
 machine; that happened once. They were seen to use up to 838, and up to 822 before this change.
 
