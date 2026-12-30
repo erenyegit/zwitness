@@ -100,8 +100,9 @@ const COMMITMENT_PEERS: usize = 4;
 /// Marks kept at every height; older ones are thinned to one per `MARK_SPACING` heights.
 const RECENT_MARKS: usize = 64;
 
-/// After this time a peer is asked for no further headers and the next one gets a turn. Not a
-/// deadline: see `sync_from_peer_for` for what may still be under way then.
+/// After this time the fastest peer, or one with a branch of its own, is asked for no further
+/// headers and the next pass over all peers begins. Not a deadline: see `sync_from_peer_for` for
+/// what may still be under way then.
 const HEADER_TURN: Duration = Duration::from_secs(5);
 
 /// Bytes of upstream compact blocks read before they are checked and stored (1000 ordinary
@@ -507,71 +508,54 @@ impl Syncer {
                 }
             }
         }
-        let chain = self.chain.as_mut().ok_or_else(|| {
-            SyncError::new(
+        if self.chain.is_none() {
+            return Err(SyncError::new(
                 ErrorKind::NoPeer,
                 "no P2P peer could provide the checkpoint headers",
-            )
-        })?;
-        // turns, so that one slow peer does not set the pace of a long sync
-        let mut more = true;
-        while more {
-            more = false;
+            ));
+        }
+        // Every peer is asked one question in each pass, so that each one can show another branch
+        // or the end of its headers, and the fastest one goes on for a turn before the next pass.
+        // The last pass, in which nobody has more, asks everyone.
+        let shared = self.shared.clone();
+        let pool = &shared.peers;
+        let mut looked = Instant::now();
+        let mut failed: Vec<SocketAddr> = Vec::new();
+        loop {
             self.headers_answered = false;
-            for _ in 0..pool.connected() {
-                // busy peers come back after a piece of a full-block check
-                let Some(mut p) = pool.take_first(&[], self.shared.cfg.peer_timeout) else {
-                    break;
-                };
-                let t0 = Instant::now();
-                let r = sync_from_peer_for(&mut p, chain, HEADER_TURN);
-                if p.has_more_headers() {
-                    self.more_after = Some((p.addr, chain.tip_height()));
-                } else if r.is_ok() && self.more_after.is_some_and(|(a, _)| a == p.addr) {
-                    self.more_after = None; // that was all it had
-                }
-                match r {
-                    Ok(r) => {
-                        self.shared.health.peer_answered(p.addr);
-                        self.headers_answered = true;
-                        more |= r.more;
-                        if r.added >= 1_000 {
-                            eprintln!(
-                                "[sync] {} headers from {} verified in {:.1} s",
-                                r.added,
-                                p.addr,
-                                t0.elapsed().as_secs_f64()
-                            );
-                        }
-                        if let Some((fork, old)) = r.reorg {
-                            eprintln!(
-                                "[sync] reorg from {}: fork at {fork}, old tip {old}, new tip {}",
-                                p.addr,
-                                chain.tip_height()
-                            );
-                        }
-                        if let Some((fork, n)) = r.unfinished_branch {
-                            eprintln!(
-                                "[sync] {} has another branch from {fork}, with less work than ours after {n} headers; the rest in the next round",
-                                p.addr
-                            );
-                        }
-                        if r.branch_limit {
-                            eprintln!(
-                                "[sync] WARNING: {} has another branch from {}, given up after {MAX_BRANCH_LEN} headers with less work than ours; its later headers were not looked at",
-                                p.addr,
-                                r.rejected_weaker_branch.unwrap_or_default()
-                            );
-                        }
-                        pool.put(p);
+            let mut fastest: Option<(f64, SocketAddr)> = None;
+            let mut asked: Vec<SocketAddr> = Vec::new();
+            // busy peers come back after a piece of a full-block check
+            while let Some(p) = pool.take_first(&asked, shared.cfg.peer_timeout) {
+                let addr = p.addr;
+                asked.push(addr);
+                match self.ask_for_headers(p, Duration::ZERO) {
+                    Some((true, speed)) if fastest.is_none_or(|(s, _)| speed > s) => {
+                        fastest = Some((speed, addr));
                     }
-                    Err(e) => {
-                        eprintln!("[sync] peer {} dropped: {e}", p.addr);
-                        pool.drop_peer(p);
-                    }
+                    Some(_) => {}
+                    None => failed.push(addr),
                 }
             }
+            let Some((_, addr)) = fastest else {
+                break; // nobody has more
+            };
+            // A long sync does not stay with the peers it began with. One that failed is left out
+            // until the next round: a silent one would cost its timeout each time.
+            if looked.elapsed() >= shared.cfg.poll && pool.connected() < shared.cfg.target_peers {
+                looked = Instant::now();
+                let (shared, failed) = (shared.clone(), failed.clone());
+                thread::spawn(move || shared.peers.refill_except(&failed));
+            }
+            let mut others = pool.addresses();
+            others.retain(|a| *a != addr);
+            if let Some(p) = pool.take_first(&others, shared.cfg.peer_timeout)
+                && self.ask_for_headers(p, HEADER_TURN).is_none()
+            {
+                failed.push(addr);
+            }
         }
+        let chain = self.chain.as_mut().unwrap();
         // answered by any later header: whoever sent it went on to the end of its own
         if self.more_after.is_some_and(|(_, h)| h < chain.tip_height()) {
             self.more_after = None;
@@ -600,6 +584,70 @@ impl Syncer {
         }
         v.chain = Some(snapshot);
         Ok(())
+    }
+
+    /// One turn of header sync with `p`, which goes back to the pool unless it failed. Returns
+    /// whether it has more on top of our tip, and how many headers we got further by per second of
+    /// waiting for it.
+    ///
+    /// A peer with a competing branch always gets a whole [`HEADER_TURN`]: its branch has to
+    /// overtake ours within a limited number of headers, so it must not fall behind the others.
+    fn ask_for_headers(&mut self, mut p: Peer, turn: Duration) -> Option<(bool, f64)> {
+        let shared = self.shared.clone();
+        let chain = self.chain.as_mut()?;
+        let (t0, waited) = (Instant::now(), p.waited_for_headers());
+        let before = chain.tip_height();
+        let mut r = sync_from_peer_for(&mut p, chain, turn);
+        if turn < HEADER_TURN && matches!(&r, Ok(r) if r.unfinished_branch.is_some()) {
+            r = sync_from_peer_for(&mut p, chain, HEADER_TURN);
+        }
+        if p.has_more_headers() {
+            self.more_after = Some((p.addr, chain.tip_height()));
+        } else if r.is_ok() && self.more_after.is_some_and(|(a, _)| a == p.addr) {
+            self.more_after = None; // that was all it had
+        }
+        match r {
+            Ok(r) => {
+                shared.health.peer_answered(p.addr);
+                self.headers_answered = true;
+                let s = t0.elapsed().as_secs_f64();
+                let further = chain.tip_height().saturating_sub(before);
+                if r.added >= 1_000 {
+                    eprintln!(
+                        "[sync] {} headers from {} verified in {:.1} s",
+                        r.added, p.addr, s
+                    );
+                }
+                if let Some((fork, old)) = r.reorg {
+                    eprintln!(
+                        "[sync] reorg from {}: fork at {fork}, old tip {old}, new tip {}",
+                        p.addr,
+                        chain.tip_height()
+                    );
+                }
+                if let Some((fork, n)) = r.unfinished_branch {
+                    eprintln!(
+                        "[sync] {} has another branch from {fork}, with less work than ours after {n} headers; the rest in the next round",
+                        p.addr
+                    );
+                }
+                if r.branch_limit {
+                    eprintln!(
+                        "[sync] WARNING: {} has another branch from {}, given up after {MAX_BRANCH_LEN} headers with less work than ours; its later headers were not looked at",
+                        p.addr,
+                        r.rejected_weaker_branch.unwrap_or_default()
+                    );
+                }
+                let waited = p.waited_for_headers() - waited;
+                shared.peers.put(p);
+                Some((r.more, f64::from(further) / waited.as_secs_f64()))
+            }
+            Err(e) => {
+                eprintln!("[sync] peer {} dropped: {e}", p.addr);
+                shared.peers.drop_peer(p);
+                None
+            }
+        }
     }
 
     /// Drops a stored block that failed the full-block check (and the blocks after it), so it
@@ -1512,7 +1560,243 @@ type CheckedBlock = (u32, Arc<BlockHeader>, CompactBlock, Vec<[u8; 32]>);
 
 #[cfg(test)]
 mod tests {
-    use super::caught_up;
+    use std::collections::HashMap;
+    use std::io::Write;
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::thread;
+    use std::time::Duration;
+
+    use zwitness_core::chain::HeaderChain;
+    use zwitness_core::daa::CONTEXT_LEN;
+    use zwitness_core::header::BlockHeader;
+    use zwitness_p2p::codec;
+
+    use super::{Syncer, caught_up};
+    use crate::state::Shared;
+    use crate::{Config, PeerSource, Start, connect_upstream_with};
+
+    /// 785 mainnet headers from the NU8 activation block on.
+    fn real() -> Vec<BlockHeader> {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../zwitness-core/tests/fixtures"
+        );
+        ["headers_long.bin", "headers_more.bin"]
+            .iter()
+            .flat_map(|f| {
+                let b = std::fs::read(format!("{dir}/{f}")).unwrap();
+                let hs = b.chunks(1487).map(|c| BlockHeader::parse(c).unwrap());
+                hs.collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Sends real headers to one connection, each answer after `wait`, the handshake too.
+    /// `first` runs before the first answer.
+    fn send_headers(
+        l: TcpListener,
+        wait: Duration,
+        asked: Arc<AtomicUsize>,
+        first: impl Fn() + Send + 'static,
+    ) {
+        thread::spawn(move || {
+            let hs = real();
+            let at: HashMap<[u8; 32], usize> = hs.iter().map(|h| h.hash()).zip(1..).collect();
+            let mut s: TcpStream = l.accept().unwrap().0;
+            while let Ok(Ok((cmd, p))) = codec::read_message(&mut s) {
+                let answer = match cmd.as_str() {
+                    "version" => {
+                        let v = codec::version_payload(7, 1_800_000_000, "/fake:0/", 3_685_784);
+                        [codec::encode("version", &v), codec::encode("verack", &[])].concat()
+                    }
+                    "getheaders" => {
+                        if asked.fetch_add(1, SeqCst) == 0 {
+                            first();
+                        }
+                        // version, count, then the locator, newest first
+                        let from = p[5..5 + 32 * p[4] as usize]
+                            .chunks(32)
+                            .find_map(|h| at.get(h).copied())
+                            .unwrap_or(0);
+                        let some = &hs[from..(from + 160).min(hs.len())];
+                        let mut out = vec![some.len() as u8];
+                        for h in some {
+                            out.extend_from_slice(h.raw());
+                            out.push(0);
+                        }
+                        codec::encode("headers", &out)
+                    }
+                    _ => continue,
+                };
+                thread::sleep(wait);
+                if s.write_all(&answer).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn listen() -> (TcpListener, SocketAddr) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap();
+        (l, a)
+    }
+
+    /// A syncer with these peers and an upstream that is never asked.
+    fn syncer(rt: &tokio::runtime::Runtime, peers: Vec<SocketAddr>) -> Syncer {
+        let (_l, up) = listen();
+        let mut cfg = Config::mainnet(&format!("http://{up}"), Start::Nu8);
+        cfg.target_peers = peers.len();
+        cfg.peers = PeerSource::Fixed(peers);
+        cfg.poll = Duration::ZERO;
+        let client = rt
+            .block_on(connect_upstream_with(&cfg.upstream, Duration::from_secs(1)))
+            .unwrap();
+        Syncer::new(Shared::new(cfg), rt.handle().clone(), client)
+    }
+
+    #[test]
+    fn slow_peers_do_not_get_the_long_turns() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // the pool gives out the peer that connected last first: the slow one
+        let waits = [0, 1_000];
+        let (ls, addrs): (Vec<_>, Vec<_>) = waits.iter().map(|_| listen()).unzip();
+        let asked: [Arc<AtomicUsize>; 2] = Default::default();
+        for ((l, ms), a) in ls.into_iter().zip(waits).zip(&asked) {
+            send_headers(l, Duration::from_millis(ms), a.clone(), || ());
+        }
+        let mut s = syncer(&rt, addrs);
+        s.sync_headers().map_err(|e| e.msg).unwrap();
+        assert_eq!(s.chain.unwrap().tip_height(), 3_685_784);
+        // Five answers have headers: the one the chain begins with, one from each peer, and two
+        // from the fastest. In the last pass both say that there is no more.
+        let n = asked[1].load(SeqCst);
+        assert!((2..=3).contains(&n), "the slow peer was asked {n} times");
+    }
+
+    #[test]
+    fn a_long_header_sync_takes_in_peers_that_come_later() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (slow, a) = listen();
+        // refuses connections until the slow peer is asked for the first time
+        let (closed, b) = listen();
+        drop(closed);
+        let late = Arc::new(AtomicUsize::new(0));
+        let l = late.clone();
+        send_headers(
+            slow,
+            Duration::from_millis(200),
+            Arc::default(),
+            move || {
+                send_headers(
+                    TcpListener::bind(b).unwrap(),
+                    Duration::ZERO,
+                    l.clone(),
+                    || (),
+                );
+            },
+        );
+        let mut s = syncer(&rt, vec![a, b]);
+        s.sync_headers().map_err(|e| e.msg).unwrap();
+        assert_eq!(s.chain.as_ref().unwrap().tip_height(), 3_685_784);
+        assert!(late.load(SeqCst) > 0);
+        assert_eq!(s.shared.peers.connected(), 2);
+    }
+
+    #[test]
+    fn a_peer_that_failed_is_not_looked_for_again_in_the_same_sync() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (good, a) = listen();
+        send_headers(good, Duration::from_millis(100), Arc::default(), || ());
+        let (bad, b) = listen();
+        let connected = Arc::new(AtomicUsize::new(0));
+        let n = connected.clone();
+        thread::spawn(move || {
+            // ends each connection when it is asked for headers
+            for s in bad.incoming() {
+                n.fetch_add(1, SeqCst);
+                let mut s = s.unwrap();
+                while let Ok(Ok((cmd, _))) = codec::read_message(&mut s) {
+                    if cmd == "getheaders" {
+                        break;
+                    }
+                    if cmd == "version" {
+                        let v = codec::version_payload(7, 1_800_000_000, "/fake:0/", 3_685_784);
+                        s.write_all(&codec::encode("version", &v)).unwrap();
+                        s.write_all(&codec::encode("verack", &[])).unwrap();
+                    }
+                }
+            }
+        });
+        let mut s = syncer(&rt, vec![a, b]);
+        s.sync_headers().map_err(|e| e.msg).unwrap();
+        assert_eq!(s.chain.as_ref().unwrap().tip_height(), 3_685_784);
+        assert_eq!(connected.load(SeqCst), 1);
+        // the next round tries it again
+        s.sync_headers().map_err(|e| e.msg).unwrap();
+        assert_eq!(connected.load(SeqCst), 2);
+    }
+
+    /// Between two questions the pool can return its idle peers in another order.
+    #[test]
+    fn each_pass_asks_every_peer_once() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (ls, addrs): (Vec<_>, Vec<_>) = (0..4).map(|_| listen()).unzip();
+        let asked: [Arc<AtomicUsize>; 4] = Default::default();
+        for (l, a) in ls.into_iter().zip(&asked) {
+            send_headers(l, Duration::from_millis(30), a.clone(), || ());
+        }
+        let mut s = syncer(&rt, addrs);
+        s.sync_headers().map_err(|e| e.msg).unwrap();
+        let shared = s.shared.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let end = stop.clone();
+        let shuffle = thread::spawn(move || {
+            while !end.load(SeqCst) {
+                shared.peers.keepalive();
+            }
+        });
+        let count = || asked.each_ref().map(|a| a.load(SeqCst));
+        for _ in 0..10 {
+            // nobody has more: one pass
+            let before = count();
+            s.sync_headers().map_err(|e| e.msg).unwrap();
+            assert_eq!(count(), before.map(|n| n + 1));
+        }
+        stop.store(true, SeqCst);
+        shuffle.join().unwrap();
+    }
+
+    /// A peer with another branch is not held to one question a pass: its branch must overtake
+    /// ours within `MAX_BRANCH_LEN` headers, and ours goes on meanwhile.
+    #[test]
+    fn a_peer_with_another_branch_gets_a_whole_turn() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let hs = real();
+        let cp = Config::mainnet("http://127.0.0.1:1", Start::Nu8).checkpoint;
+        let mut chain =
+            HeaderChain::from_checkpoint(cp.height, cp.hash, hs[..CONTEXT_LEN].to_vec()).unwrap();
+        // as much work per header as mainnet has, and longer than what one answer brings
+        for i in 0..200u32 {
+            let mut raw = hs[CONTEXT_LEN].raw().to_vec();
+            raw[4..36].copy_from_slice(&chain.tip().hash());
+            raw[108..112].copy_from_slice(&i.to_le_bytes());
+            chain.push_unchecked(BlockHeader::parse(&raw).unwrap());
+        }
+        let (l, a) = listen();
+        let asked = Arc::new(AtomicUsize::new(0));
+        send_headers(l, Duration::ZERO, asked.clone(), || ());
+        let mut s = syncer(&rt, vec![a]);
+        s.chain = Some(chain);
+        s.shared.peers.refill();
+        let p = s.shared.peers.take(Duration::from_secs(5)).unwrap();
+        s.ask_for_headers(p, Duration::ZERO).unwrap();
+        let hash = |c: &HeaderChain| c.get(cp.height + 1).unwrap().hash();
+        assert_eq!(hash(s.chain.as_ref().unwrap()), hs[CONTEXT_LEN].hash());
+        assert!(asked.load(SeqCst) > 1);
+    }
 
     #[test]
     fn caught_up_needs_answers_of_this_round() {

@@ -148,6 +148,11 @@ impl PeerPool {
 
     /// Connects new peers in parallel until `target` are connected or candidates run out.
     pub fn refill(&self) -> usize {
+        self.refill_except(&[])
+    }
+
+    /// [`Self::refill`] without the addresses in `avoid`.
+    pub fn refill_except(&self, avoid: &[SocketAddr]) -> usize {
         if self.connected() >= self.target {
             return 0;
         }
@@ -167,6 +172,7 @@ impl PeerPool {
                 .into_iter()
                 .filter(|a| {
                     !g.in_use.contains(a)
+                        && !avoid.contains(a)
                         && (!g.tried.contains_key(a) || matches!(self.source, PeerSource::Fixed(_)))
                 })
                 .take(48)
