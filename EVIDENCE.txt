@@ -10,11 +10,12 @@ histories, answers from another branch, shared last pieces, header turns, first 
 Source, as git object ids (compare with: git ls-tree HEAD)
   zwitness-core    dec17ddd0019a313d7e59ab43b0a10f529a2805a
   zwitness-p2p     e9d404a566e1aa85497738ba80249f3bb11da9a6
-  zwitness-proxy   8415de42c7596b0d5856605144eb753cedd9daf5
+  zwitness-proxy   7ca42d00f6dae695e9589d481b01093ef4fcd243
   tools            48b4174207b03ac52da54571379d2a23de6143a0
   Cargo.lock       866365207882be241bfa0f8da6c4f4f689d0a1cc
   .github          35d6b92d61fcb8c9d3fa0dc164d6973aeeaad6fd
 Each result below names what it was made with if that is an earlier version:
+  0cd8c79   the version before a round waited for a search that had begun before it
   e59c448   the version before the first question for headers stopped waiting; its program
             6756d7a1dba39b2c7aa8a4cfe30e7f6da47ad3da7b174273a6a597b398dbdb0a
   9951e14   the version with the header turns before one search at a time and before tests ended their
@@ -44,11 +45,11 @@ and one that only tests are built with (history::inside_epoch), and zwitness-p2p
 peer had more headers and how long its answers took.
 
 Tests and checks
-- 193 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
+- 198 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
   clippy with -D warnings (1.100.1 and 1.91.0) and doc with -D warnings gave no warnings.
 - The steps of .github/workflows/checks.yml were run on the machine above from a clean clone with
   empty Rust and cargo directories, without network after the download step, and passed. That was
-  before forty tests were added and nine changed. This is not a run on GitHub: those are shown there, at
+  before forty-five tests were added and nine changed. This is not a run on GitHub: those are shown there, at
   the commit and the pull request, and are not repeated here.
 - [04803c5, not repeated] 16 trials in which one rule of the health report and of the limits was removed
   or changed on purpose: a test failed in each. At first one was missed (turns given in order of
@@ -145,35 +146,64 @@ checkpoints in each pool and the same roots (tools/wallet_gate.py).
 The first question for headers [recorded data, and four short looks at mainnet]
 In e59c448 a round asked nobody before every connection attempt of its search had ended, so one silent
 address held back all the others for the 10 s timeout. Now the first peer that has connected is asked at
-once. The headers are still not complete before the search has ended and whoever it brought was asked.
-Fake peers on the same machine, 32,000 recorded headers, each answer after 0.1 s, 5 runs each, both programs
-side by side. Both were built with the same extra lines that print the time of each step; the times count from
-the first line of the program. Seconds from the first finished handshake to the first getheaders sent, and to
-all headers, median (least to most):
-                              to the first getheaders                         to all headers
-                              e59c448                   this version           e59c448  this version
-  8 ready                      0.126 (0.033 to 0.160)   0.007 (0.003 to 0.013)   29.9     29.7
-  8 ready, 1 silent            9.976 (9.933 to 10.168)  0.001 (0.001 to 0.010)   38.5     31.0
-  1 ready                      0.000 (0.000 to 0.001)   0.009 (0.000 to 0.011)   23.6     23.9
-  1 ready, 1 silent           10.059 (10.026 to 10.259) 0.004 (0.001 to 0.010)   34.5     23.7
-  3 ready, 1 no TCP answer     9.908 (9.906 to 9.909)   0.002 (0.001 to 0.009)   33.4     24.4
-A connection took 0.001 to 0.068 s and the first handshake ended 0.10 to 0.25 s after the start in all of
-them. The stored chains were byte for byte the recorded one, and both programs opened the same number of
-connections and received 47.6 MB. They asked the same number of questions. The silent address takes the
-connection and never answers the handshake; the other one gives no answer to the TCP connection. No names
-are looked up in this test.
-On mainnet from NU8, 2026-12-30, two runs of 20 s with each program, in turn and 130 s apart, with a build
-before the last correction, which concerns only the end of the headers. Looking up the seeds took 0.3 to 1.0
-s and the first handshake ended 0.5 to 1.1 s after the start in all four. From there to the first
-getheaders: 3.1 and 9.7 s with e59c448, 0.005 s twice with this version. In one of the two the first peer
-had no use: its answer did not begin at the checkpoint, and the second one was asked 0.6 s later. The time
-of a whole first sync on mainnet was not compared.
-5 trials in which one rule of this was removed on purpose: a test failed in each. An earlier form of this
-change went round for ever while one connection was in use elsewhere; an end-to-end test that was there
-already showed it. One test in which two peers share a piece failed once in about 170 runs of this version
-and not in 170 of e59c448 (4 requests where 5 were expected, which the test allows only next to a fast
-peer); why is not known. Another one of that kind failed in 2 of 88 runs of e59c448 on a busy machine and in
-none of 89 of this version.
+once, and the headers still count as complete only when the search has ended and whoever it brought was
+asked.
+A first form of this, 0cd8c79, could end too early. If a search from before was still under way, the round
+began none and took that for a search that had ended: with one peer connected that has 311 headers and
+another one still in its handshake that has 785, it ended at 3,685,310 instead of 3,685,784. An independent
+review found that. The pool now counts the searches begun and ended, and a round waits for the one under way
+and for one that began after it. The test for it needs no fixed time: the late peer answers the handshake
+when the round waits for the search, or when the round has ended. It fails with 0cd8c79 and with that wait
+taken out.
+Full-block checks that found no peer also began searches of their own, side by side: in a test five at once,
+in e59c448 too. Now all searches go through the same place, one at a time; callers that waited together
+share the next one.
+Fake peers on the same machine, 32,000 recorded headers, each answer after 0.1 s, 5 runs each, the programs
+side by side. All were built with the same extra lines that print the time of each step. Times are seconds,
+median (least to most), and count from the first line of the program; the gap is from the first finished
+handshake, or the beginning of the round if that is later, to the first getheaders.
+                                      gap                                           end of the headers
+                                      e59c448                 this version          e59c448  0cd8c79  this version
+  3 ready                             0.004 (0.001-0.086)     0.009 (0.000-0.009)   26.4     26.5     26.4
+  1 ready, 1 silent                   10.288 (9.958-10.354)   0.007 (0.002-0.010)   34.8     24.4     24.1
+  3 ready, 1 no TCP answer            9.908 (9.907-9.919)     0.006 (0.001-0.009)   33.1     23.3     23.2
+  earlier search, 1 silent            10.395 (10.101-10.406)  0.001 (0.000-0.002)   32.8     22.5     22.6
+  late peer with more                 7.900 (7.899-7.903)     0.010 (0.004-0.010)   31.9     26.0     25.9
+  earlier search, late peer with more 8.002 (8.001-8.006)     0.000 (0.000-0.001)   31.9     5.9 *    26.4
+  800 headers, 1 silent               10.141 (9.946-10.266)   0.010 (0.007-0.015)   11.1     10.3     10.3
+  1 ready, 1 in use for 5 s           0.000 (0.000-0.000)     0.000 (0.000-0.001)   29.0     29.2     29.3
+  * too early in all 5 runs: 8,000 of 32,000 headers.
+In every other run the stored chain was byte for byte the recorded one. A silent address takes the
+connection and never answers the handshake. The late peer ends its handshake after 8 s and has all the
+headers, the ready one 8,000. In the lines with an earlier search that search began before the first round.
+A connection took 0.001 to 0.02 s and the first handshake ended 0.10 to 0.22 s after the start. The other
+runs received 47.6 MB, 49.1 MB with the late peer and 1.2 MB for 800 headers, medians; e59c448 opened one
+connection more where a search was under way, as it began a second one. CPU time (5 to 8 s, 0.2 s for 800
+headers, medians) and the highest memory use (102 to 103 MB; 9 MB for 800 headers) did not differ clearly.
+The programs: e59c448 03b48bab2787cd23cdda3bbba7db5472277e6f1039eab88ca3f23d67721c2ad4, 0cd8c79
+f47e5bac512ff0ac22c96b33767748524aff688dc49b051736412f29612d0faf, this version
+bf846d4efefb8950ac81ae42d099f3dda142a051f15ddee883dfc8924e1b3ad0.
+On mainnet from NU8, 2026-12-30, with the same programs, two runs of 20 s each, in turn and 130 s apart:
+looking up the seeds took 0.4 to 1.1 s, the first handshake ended 0.5 to 2.3 s after the start, and the
+first getheaders went out 11.4 and 10.3 s later with e59c448, less than 0.01 s later in both runs of this
+version. The time of a whole first sync on mainnet was not compared.
+9 trials in which one rule was removed or changed: a test failed in each, for the reason it is there for.
+Before that one new test failed for another reason on a busy machine (a peer timeout of 0.5 s was too short
+for the handshake) and one was wrong (below); both were changed and the trials repeated.
+
+Two tests that failed now and then [test]
+two_peers_share_the_last_piece_of_a_range ("4 getdata" instead of 5) showed a fault of the proxy, in e59c448
+too. While the syncer waited for a busy peer, the pool kept an idle one for it, also one the syncer had
+asked already and did not want. The full-block check could not use that peer for up to the peer timeout, so
+one peer fetched the piece alone. The data were right, only slower. A log of who holds which peer showed it
+in each failure looked at (3 of 160 runs of e59c448 and 2 of 160 of 0cd8c79 failed). Such a peer now goes to
+the check; the test for that has a fixed order and fails without the change, and the old test is as it was.
+a_second_copy_does_not_replace_the_block_that_was_checked relied on two peers staying equally fast. On a
+busy machine a bad copy could come before the good one, and then the proxy rightly dropped that peer. The
+peers now send in a fixed order, told by the proxy's answers to pings; what is expected did not change. A
+first form of that order was wrong and failed in 25 of 160 runs. At the end both tests ran 240 times each on
+a busy machine: no failure with this version; with e59c448 none and 2. In an earlier run of the same kind 2
+of 240 failed because the test data were being copied at that moment; it was repeated.
 
 Two peers share the last pieces of a range [test]
 When no piece of 64 blocks is left to hand out, a second peer is given a piece that is still under way.

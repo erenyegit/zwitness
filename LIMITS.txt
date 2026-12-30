@@ -74,8 +74,14 @@ PEERS
   most once in the time between two rounds (--poll-secs) and one such search at a time. When 8 are
   connected, slow ones are not replaced.
 - Headers are asked for as soon as one peer has connected, but they count as complete only when every
-  connection attempt of the same search has ended and those that connected were asked too. With silent
-  addresses that takes at least their 10 s timeout, however short the header sync is.
+  connection attempt of that round's search, and of a search still under way from before it, has ended
+  and those that connected were asked too. With silent addresses that takes at least their 10 s timeout,
+  however short the header sync is.
+- That is all it means: nobody the proxy was connected to had more. A peer in use for a full-block check
+  is waited for only as long as the peer timeout. One that connects later, in a search begun during a
+  long header sync, is asked in the next round if the last question has gone out by then.
+- There is one search at a time, with at most 48 connection attempts, whoever asks for it. A full-block
+  check that finds no peer waits for the search under way and then for one of its own.
 
 TIME
 - A peer is asked for no more headers after 5 seconds of its turn. This is a budget looked at between

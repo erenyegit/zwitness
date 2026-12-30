@@ -234,6 +234,10 @@ enum PeerKind {
     /// like `Slow` with these milliseconds, and from this block of a connection on (counted from
     /// 0) like `AnotherTx`
     TurnsBad(u64, usize),
+    /// good blocks, in the order that `Order` names
+    First(&'static Order),
+    /// the same, but from the 19th block of the piece on like `AnotherTx`
+    Second(&'static Order),
     /// knows the chain from `NU7_END` on, and does not have the block `HeldBack` names
     FromNu7(&'static HeldBack),
     /// knows more headers than one message holds; closes the connection when it is asked for
@@ -251,6 +255,33 @@ struct HeldBack {
     headers: AtomicUsize,
     /// whether a `BreaksOff` peer sent the first headers of a sync
     began: AtomicBool,
+}
+
+/// Two peers that share a piece of 30 blocks: neither sends a block of it before both were asked
+/// for all of it, and `Second` sends no bad block before the proxy has dealt with the other 12 of
+/// `First` (it answers a ping after each).
+#[derive(Debug, Default)]
+struct Order {
+    asked: AtomicUsize,
+    dealt_with: AtomicUsize,
+}
+
+impl PartialEq for Order {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+/// Waits until `n` is `least`; false if that takes too long, and then the test fails.
+fn reached(n: &AtomicUsize, least: usize) -> bool {
+    let end = Instant::now() + std::time::Duration::from_secs(30);
+    while n.load(SeqCst) < least {
+        if Instant::now() > end {
+            return false;
+        }
+        thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
 }
 
 impl PartialEq for HeldBack {
@@ -359,9 +390,15 @@ fn serve_peer(mut s: std::net::TcpStream, kind: PeerKind, getdata: Arc<AtomicUsi
         let _ = s.write_all(&codec::encode(cmd, p));
     };
     let mut blocks_sent = 0;
+    // read before their turn
+    let mut early = std::collections::VecDeque::new();
     loop {
-        let Ok(Ok((cmd, p))) = read_message(&mut s) else {
-            return;
+        let (cmd, p) = match early.pop_front() {
+            Some(m) => m,
+            None => match read_message(&mut s) {
+                Ok(Ok(m)) => m,
+                _ => return,
+            },
         };
         match cmd.as_str() {
             "version" => {
@@ -422,10 +459,32 @@ fn serve_peer(mut s: std::net::TcpStream, kind: PeerKind, getdata: Arc<AtomicUsi
                     continue;
                 }
                 let inv = codec::parse_inv(&p).unwrap();
+                if let PeerKind::First(o) | PeerKind::Second(o) = kind
+                    && inv.len() == codec::GETDATA_MAX_BLOCK_COUNT
+                {
+                    // two of them are sent at once: this is the rest of the piece
+                    if early.is_empty() {
+                        let Ok(Ok(rest)) = read_message(&mut s) else {
+                            return;
+                        };
+                        early.push_back(rest);
+                    }
+                    o.asked.fetch_add(1, SeqCst);
+                    if !reached(&o.asked, 2) {
+                        return;
+                    }
+                    blocks_sent = 0; // of this piece
+                }
                 let mut missing = Vec::new();
                 for (_, hash) in inv {
                     if let PeerKind::Slow(ms) | PeerKind::TurnsBad(ms, _) = kind {
                         thread::sleep(std::time::Duration::from_millis(ms));
+                    }
+                    if let PeerKind::Second(o) = kind
+                        && blocks_sent >= 18
+                        && !reached(&o.dealt_with, 12)
+                    {
+                        return;
                     }
                     let h = if kind == PeerKind::WrongBlock {
                         Some(H0 + 100)
@@ -454,6 +513,7 @@ fn serve_peer(mut s: std::net::TcpStream, kind: PeerKind, getdata: Arc<AtomicUsi
                             PeerKind::BadTxs => alter_txs(&b),
                             PeerKind::AnotherTx => another_tx(&b, h),
                             PeerKind::TurnsBad(_, n) if blocks_sent >= n => another_tx(&b, h),
+                            PeerKind::Second(_) if blocks_sent >= 18 => another_tx(&b, h),
                             _ => b,
                         })
                     });
@@ -461,6 +521,20 @@ fn serve_peer(mut s: std::net::TcpStream, kind: PeerKind, getdata: Arc<AtomicUsi
                         Some(b) => {
                             send(&mut s, "block", &b);
                             blocks_sent += 1;
+                            if let PeerKind::First(o) = kind {
+                                send(&mut s, "ping", &[7; 8]);
+                                loop {
+                                    match read_message(&mut s) {
+                                        Ok(Ok((cmd, _))) if cmd == "pong" => break,
+                                        Ok(Ok(m)) => early.push_back(m),
+                                        _ => return,
+                                    }
+                                }
+                                // blocks sent before the piece do not count
+                                if o.asked.load(SeqCst) == 2 {
+                                    o.dealt_with.fetch_add(1, SeqCst);
+                                }
+                            }
                         }
                         None => missing.push(hash),
                     }
@@ -2066,10 +2140,13 @@ async fn check_again(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_copy_does_not_replace_the_block_that_was_checked() {
-    // 30 blocks, all asked of both peers at once, from opposite ends. The peers are equally fast,
-    // so from its 19th block on the second one sends only what has arrived from the first one,
-    // and those copies are bad ones.
-    let kinds = [PeerKind::Slow(40), PeerKind::TurnsBad(40, 18)];
+    // 30 blocks, all asked of both peers at once, from opposite ends. The bad ones that the second
+    // peer sends are copies of blocks that have arrived from the first one, whichever began.
+    static ORDER: Order = Order {
+        asked: AtomicUsize::new(0),
+        dealt_with: AtomicUsize::new(0),
+    };
+    let kinds = [PeerKind::First(&ORDER), PeerKind::Second(&ORDER)];
     let (shared, counts) = synced_once(&kinds, 30).await;
     let asked = || counts.iter().map(|c| c.load(SeqCst)).sum::<usize>();
     let before = asked();
@@ -5066,6 +5143,31 @@ fn the_syncer_gets_a_peer_before_waiting_checks() {
     drop(tx);
     let order: Vec<&str> = rx.into_iter().collect();
     assert_eq!(order, ["syncer", "check", "check", "check", "check"]);
+}
+
+/// The syncer waits for the peer it has not asked yet. The other one is of no use to it, and a
+/// check gets that one meanwhile.
+#[test]
+fn a_peer_the_syncer_does_not_want_is_not_kept_for_it() {
+    let t = std::time::Duration::from_secs(5);
+    let source = PeerSource::Fixed(vec![fake_peer(), fake_peer()]);
+    let pool = zwitness_proxy::peers::PeerPool::new(source, 2, t);
+    assert_eq!(pool.refill(), 2);
+    let [busy, asked] = [(); 2].map(|()| pool.take(t).unwrap());
+    let (busy_addr, asked_addr) = (busy.addr, asked.addr);
+    thread::scope(|s| {
+        let syncer = s.spawn(|| pool.take_first(&[asked_addr], t).map(|p| p.addr));
+        while !pool.syncer_waits() {
+            thread::yield_now();
+        }
+        pool.put(asked);
+        let got = pool.take(std::time::Duration::ZERO);
+        assert_eq!(got.map(|p| p.addr), Some(asked_addr));
+        // and the one it waits for goes to the syncer
+        pool.put(busy);
+        assert!(pool.take(std::time::Duration::ZERO).is_none());
+        assert_eq!(syncer.join().unwrap(), Some(busy_addr));
+    });
 }
 
 // ---------------------------------------------------------------- catching up after a start

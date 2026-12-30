@@ -92,6 +92,10 @@ pub struct Syncer {
     /// A peer that had more headers after this height when it was last heard of. Its connection
     /// may have broken since, and the peers that are left may be behind it.
     more_after: Option<(SocketAddr, u32)>,
+    /// How often the header sync waited for its search although nobody has more, so that tests
+    /// can tell that from a sync that has ended.
+    #[cfg(test)]
+    waits: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Least number of peers asked for the block a commitment check needs (see
@@ -235,6 +239,8 @@ impl Syncer {
             upstream_behind: false,
             headers_answered: false,
             more_after: None,
+            #[cfg(test)]
+            waits: Arc::default(),
         }
     }
 
@@ -492,18 +498,13 @@ impl Syncer {
             }
         }
         // A peer is used as soon as it is connected: one silent address keeps the search going
-        // for the whole peer timeout, and longer.
+        // for the whole peer timeout, and longer. The thread ends when every search from before
+        // and one that began now have ended, or when enough peers are connected.
         let shared = self.shared.clone();
         let pool = &shared.peers;
         let search = {
             let shared = shared.clone();
-            thread::spawn(move || {
-                let pool = &shared.peers;
-                // the one of the round before can still be under way, without us
-                if pool.refill_except(&[]).is_none() && pool.connected() == 0 {
-                    pool.refill();
-                }
-            })
+            thread::spawn(move || shared.peers.refill())
         };
         let searched = || search.is_finished() || pool.connected() >= shared.cfg.target_peers;
         while pool.connected() == 0 && !searched() {
@@ -569,6 +570,8 @@ impl Syncer {
                 // Nobody has more. If the search went on meanwhile, whoever it still brings is
                 // asked too. Once only: a peer can be in use elsewhere for as long as it likes.
                 while !searched() {
+                    #[cfg(test)]
+                    self.waits.fetch_add(1, Ordering::SeqCst);
                     thread::sleep(Duration::from_millis(10));
                 }
                 if last || pool.addresses().iter().all(|a| asked.contains(a)) {
@@ -1698,13 +1701,59 @@ mod tests {
         (l, a)
     }
 
+    /// The header sync of `s`; the height it ends at. `released` becomes true when it waits for
+    /// its search although nobody has more, or when it has ended.
+    fn end_of_headers(s: &mut Syncer, released: &AtomicBool) -> u32 {
+        let (waits, done) = (s.waits.clone(), AtomicBool::new(false));
+        let r = thread::scope(|t| {
+            t.spawn(|| {
+                while waits.load(SeqCst) == 0 && !done.load(SeqCst) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                released.store(true, SeqCst);
+            });
+            let r = s.sync_headers();
+            done.store(true, SeqCst);
+            r
+        });
+        r.map_err(|e| e.msg).unwrap();
+        s.chain.as_ref().unwrap().tip_height()
+    }
+
+    /// A peer with 311 headers, and one with all 785 that answers the handshake when `released`
+    /// is true, after it has said on the channel that it was asked for it.
+    fn short_and_late(released: &Arc<AtomicBool>) -> (Vec<SocketAddr>, mpsc::Receiver<()>) {
+        let ((short, a), (long, b)) = (listen(), listen());
+        send_up_to(311, short, Duration::ZERO, Arc::default(), |_| ());
+        let (tx, rx) = mpsc::channel();
+        let released = released.clone();
+        send_up_to(785, long, Duration::ZERO, Arc::default(), move |cmd| {
+            if cmd == "version" {
+                let _ = tx.send(());
+                while !released.load(SeqCst) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        (vec![a, b], rx)
+    }
+
     /// A syncer with these peers and an upstream that is never asked.
     fn syncer(rt: &tokio::runtime::Runtime, peers: Vec<SocketAddr>) -> Syncer {
+        syncer_with(rt, peers, Duration::from_secs(10))
+    }
+
+    fn syncer_with(
+        rt: &tokio::runtime::Runtime,
+        peers: Vec<SocketAddr>,
+        peer_timeout: Duration,
+    ) -> Syncer {
         let (_l, up) = listen();
         let mut cfg = Config::mainnet(&format!("http://{up}"), Start::Nu8);
         cfg.target_peers = peers.len();
         cfg.peers = PeerSource::Fixed(peers);
         cfg.poll = Duration::ZERO;
+        cfg.peer_timeout = peer_timeout;
         let client = rt
             .block_on(connect_upstream_with(&cfg.upstream, Duration::from_secs(1)))
             .unwrap();
@@ -1756,21 +1805,60 @@ mod tests {
     #[test]
     fn headers_do_not_end_before_the_first_search_has_ended() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let ((short, a), (long, b)) = (listen(), listen());
-        let asked: Arc<AtomicUsize> = Arc::default();
-        send_up_to(311, short, Duration::ZERO, asked.clone(), |_| ());
-        // connects after the short one was asked for its last headers and has had time to answer
-        send_up_to(785, long, Duration::ZERO, Arc::default(), move |cmd| {
-            while cmd == "version" && asked.load(SeqCst) < 2 {
-                thread::sleep(Duration::from_millis(5));
-            }
-            if cmd == "version" {
-                thread::sleep(Duration::from_millis(1_500));
-            }
+        let released: Arc<AtomicBool> = Arc::default();
+        let (peers, _) = short_and_late(&released);
+        let mut s = syncer(&rt, peers);
+        assert_eq!(end_of_headers(&mut s, &released), 3_685_784);
+    }
+
+    /// The same when the search began before, for somebody else.
+    #[test]
+    fn headers_do_not_end_before_an_earlier_search_has_ended() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let released: Arc<AtomicBool> = Arc::default();
+        let (peers, asked) = short_and_late(&released);
+        let mut s = syncer(&rt, peers);
+        let shared = s.shared.clone();
+        let earlier = thread::spawn(move || shared.peers.refill_except(&[]));
+        asked.recv().unwrap();
+        while s.shared.peers.connected() == 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(end_of_headers(&mut s, &released), 3_685_784);
+        assert_eq!(earlier.join().unwrap(), 2);
+    }
+
+    /// A search that brings nobody ends the round, and the next round begins another one.
+    #[test]
+    fn a_sync_without_peers_ends_and_the_next_one_finds_them() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (l, a) = listen();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            drop(l.accept().unwrap()); // no handshake
+            send_headers(l, Duration::ZERO, Arc::default(), || ());
+            tx.send(()).unwrap();
         });
-        let mut s = syncer(&rt, vec![a, b]);
-        s.sync_headers().map_err(|e| e.msg).unwrap();
-        assert_eq!(s.chain.unwrap().tip_height(), 3_685_784);
+        let mut s = syncer(&rt, vec![a]);
+        assert!(s.sync_headers().is_err());
+        rx.recv().unwrap();
+        assert_eq!(end_of_headers(&mut s, &AtomicBool::new(false)), 3_685_784);
+    }
+
+    /// A full-block check can use a peer for longer than the header sync waits for it.
+    #[test]
+    fn a_peer_in_use_elsewhere_does_not_keep_the_header_sync_going() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ((good, a), (busy, b), (_silent, c)) = (listen(), listen(), listen());
+        send_headers(good, Duration::ZERO, Arc::default(), || ());
+        send_headers(busy, Duration::ZERO, Arc::default(), || ());
+        let mut s = syncer_with(&rt, vec![a, b, c], Duration::from_secs(2));
+        let shared = s.shared.clone();
+        shared.peers.refill();
+        let _held = shared.peers.take_except(&[a], Duration::ZERO).unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || tx.send(s.sync_headers().is_ok()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(30)), Ok(true));
     }
 
     #[test]
