@@ -71,8 +71,8 @@ PEERS
   then the fastest one goes on for 5 seconds, and so on until nobody has more. A peer that needs seconds
   for each answer costs that time in every pass, and a silent one its timeout of 10 s once.
 - While fewer than 8 peers are connected, new ones are looked for again during a long header sync, at
-  most once in the time between two rounds (--poll-secs). When 8 are connected, slow ones are not
-  replaced.
+  most once in the time between two rounds (--poll-secs) and one such search at a time. When 8 are
+  connected, slow ones are not replaced.
 - The first header sync begins when every connection attempt of the first search has ended, which can
   take the 10 s timeout and more.
 
