@@ -154,13 +154,12 @@ impl PeerPool {
         self.search(&[])
     }
 
-    /// [`Self::refill`] without the addresses in `avoid`, unless such a search is still under
-    /// way: with silent addresses one can take longer than the time until the next is due.
-    pub fn refill_except(&self, avoid: &[SocketAddr]) -> usize {
-        let Ok(_one) = self.searching.try_lock() else {
-            return 0;
-        };
-        self.search(avoid)
+    /// [`Self::refill`] without the addresses in `avoid`. `None` at once if such a search is
+    /// still under way: with silent addresses one can take longer than the time until the next
+    /// is due.
+    pub fn refill_except(&self, avoid: &[SocketAddr]) -> Option<usize> {
+        let _one = self.searching.try_lock().ok()?;
+        Some(self.search(avoid))
     }
 
     fn search(&self, avoid: &[SocketAddr]) -> usize {

@@ -73,8 +73,9 @@ PEERS
 - While fewer than 8 peers are connected, new ones are looked for again during a long header sync, at
   most once in the time between two rounds (--poll-secs) and one such search at a time. When 8 are
   connected, slow ones are not replaced.
-- The first header sync begins when every connection attempt of the first search has ended, which can
-  take the 10 s timeout and more.
+- Headers are asked for as soon as one peer has connected, but they count as complete only when every
+  connection attempt of the same search has ended and those that connected were asked too. With silent
+  addresses that takes at least their 10 s timeout, however short the header sync is.
 
 TIME
 - A peer is asked for no more headers after 5 seconds of its turn. This is a budget looked at between

@@ -491,13 +491,34 @@ impl Syncer {
                 }
             }
         }
-        let pool = &self.shared.peers;
-        pool.refill();
+        // A peer is used as soon as it is connected: one silent address keeps the search going
+        // for the whole peer timeout, and longer.
+        let shared = self.shared.clone();
+        let pool = &shared.peers;
+        let search = {
+            let shared = shared.clone();
+            thread::spawn(move || {
+                let pool = &shared.peers;
+                // the one of the round before can still be under way, without us
+                if pool.refill_except(&[]).is_none() && pool.connected() == 0 {
+                    pool.refill();
+                }
+            })
+        };
+        let searched = || search.is_finished() || pool.connected() >= shared.cfg.target_peers;
+        while pool.connected() == 0 && !searched() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut failed: Vec<SocketAddr> = Vec::new();
         if self.chain.is_none() {
-            let cp = self.shared.cfg.checkpoint;
-            for _ in 0..pool.connected().max(1) {
+            let cp = shared.cfg.checkpoint;
+            loop {
+                let last = searched();
                 let Some(mut p) = pool.take_first(&[], Duration::from_secs(1)) else {
-                    break;
+                    if last {
+                        break;
+                    }
+                    continue;
                 };
                 match bootstrap(&mut p, &cp) {
                     Ok(c) => {
@@ -511,6 +532,7 @@ impl Syncer {
                     }
                     Err(e) => {
                         eprintln!("[sync] bootstrap from {} failed: {e}", p.addr);
+                        failed.push(p.addr);
                         pool.drop_peer(p);
                     }
                 }
@@ -524,13 +546,11 @@ impl Syncer {
         }
         // Every peer is asked one question in each pass, so that each one can show another branch
         // or the end of its headers, and the fastest one goes on for a turn before the next pass.
-        // The last pass, in which nobody has more, asks everyone.
-        let shared = self.shared.clone();
-        let pool = &shared.peers;
+        // The last pass, in which nobody has more, asks everyone the search above brought.
         let mut looked = Instant::now();
-        let mut failed: Vec<SocketAddr> = Vec::new();
         loop {
             self.headers_answered = false;
+            let last = searched();
             let mut fastest: Option<(f64, SocketAddr)> = None;
             let mut asked: Vec<SocketAddr> = Vec::new();
             // busy peers come back after a piece of a full-block check
@@ -546,7 +566,15 @@ impl Syncer {
                 }
             }
             let Some((_, addr)) = fastest else {
-                break; // nobody has more
+                // Nobody has more. If the search went on meanwhile, whoever it still brings is
+                // asked too. Once only: a peer can be in use elsewhere for as long as it likes.
+                while !searched() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                if last || pool.addresses().iter().all(|a| asked.contains(a)) {
+                    break;
+                }
+                continue;
             };
             // A long sync does not stay with the peers it began with. One that failed is left out
             // until the next round: a silent one would cost its timeout each time.
@@ -1571,8 +1599,8 @@ mod tests {
     use std::collections::HashMap;
     use std::io::Write;
     use std::net::{SocketAddr, TcpListener, TcpStream};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::Duration;
 
@@ -1609,20 +1637,38 @@ mod tests {
         asked: Arc<AtomicUsize>,
         first: impl Fn() + Send + 'static,
     ) {
+        let n = asked.clone();
+        send_up_to(785, l, wait, asked, move |cmd| {
+            if cmd == "getheaders" && n.load(SeqCst) == 1 {
+                first();
+            }
+        });
+    }
+
+    /// Like [`send_headers`], with only the first `n` headers. `before` runs before each answer.
+    fn send_up_to(
+        n: usize,
+        l: TcpListener,
+        wait: Duration,
+        asked: Arc<AtomicUsize>,
+        before: impl Fn(&str) + Send + 'static,
+    ) {
         thread::spawn(move || {
-            let hs = real();
+            let mut hs = real();
+            hs.truncate(n);
             let at: HashMap<[u8; 32], usize> = hs.iter().map(|h| h.hash()).zip(1..).collect();
             let mut s: TcpStream = l.accept().unwrap().0;
             while let Ok(Ok((cmd, p))) = codec::read_message(&mut s) {
+                if cmd == "getheaders" {
+                    asked.fetch_add(1, SeqCst);
+                }
+                before(&cmd);
                 let answer = match cmd.as_str() {
                     "version" => {
                         let v = codec::version_payload(7, 1_800_000_000, "/fake:0/", 3_685_784);
                         [codec::encode("version", &v), codec::encode("verack", &[])].concat()
                     }
                     "getheaders" => {
-                        if asked.fetch_add(1, SeqCst) == 0 {
-                            first();
-                        }
                         // version, count, then the locator, newest first
                         let from = p[5..5 + 32 * p[4] as usize]
                             .chunks(32)
@@ -1676,12 +1722,74 @@ mod tests {
             send_headers(l, Duration::from_millis(ms), a.clone(), || ());
         }
         let mut s = syncer(&rt, addrs);
+        s.shared.peers.refill(); // both are connected before the sync begins
         s.sync_headers().map_err(|e| e.msg).unwrap();
         assert_eq!(s.chain.unwrap().tip_height(), 3_685_784);
         // Five answers have headers: the one the chain begins with, one from each peer, and two
         // from the fastest. In the last pass both say that there is no more.
         let n = asked[1].load(SeqCst);
         assert!((2..=3).contains(&n), "the slow peer was asked {n} times");
+    }
+
+    #[test]
+    fn the_first_question_does_not_wait_for_a_silent_address() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (ready, a) = listen();
+        let (silent, b) = listen();
+        let (tx, rx) = mpsc::channel();
+        send_headers(ready, Duration::ZERO, Arc::default(), move || {
+            let _ = tx.send(());
+        });
+        // takes the connection and says nothing until the other peer was asked for headers. The
+        // proxy itself would give up on it after 10 s
+        let silent = thread::spawn(move || {
+            let _held = silent.accept().unwrap();
+            rx.recv_timeout(Duration::from_secs(8)).is_ok()
+        });
+        let mut s = syncer(&rt, vec![a, b]);
+        s.sync_headers().map_err(|e| e.msg).unwrap();
+        assert_eq!(s.chain.unwrap().tip_height(), 3_685_784);
+        assert!(silent.join().unwrap(), "no question while one was silent");
+    }
+
+    /// One peer alone does not say where the headers end while others are still connecting.
+    #[test]
+    fn headers_do_not_end_before_the_first_search_has_ended() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ((short, a), (long, b)) = (listen(), listen());
+        let asked: Arc<AtomicUsize> = Arc::default();
+        send_up_to(311, short, Duration::ZERO, asked.clone(), |_| ());
+        // connects after the short one was asked for its last headers and has had time to answer
+        send_up_to(785, long, Duration::ZERO, Arc::default(), move |cmd| {
+            while cmd == "version" && asked.load(SeqCst) < 2 {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if cmd == "version" {
+                thread::sleep(Duration::from_millis(1_500));
+            }
+        });
+        let mut s = syncer(&rt, vec![a, b]);
+        s.sync_headers().map_err(|e| e.msg).unwrap();
+        assert_eq!(s.chain.unwrap().tip_height(), 3_685_784);
+    }
+
+    #[test]
+    fn a_useless_first_peer_leaves_the_checkpoint_to_the_next_one() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ((useless, a), (good, b)) = (listen(), listen());
+        let asked: Arc<AtomicUsize> = Arc::default();
+        send_up_to(0, useless, Duration::ZERO, asked.clone(), |_| ());
+        send_up_to(785, good, Duration::ZERO, Arc::default(), move |cmd| {
+            while cmd == "version" && asked.load(SeqCst) < 1 {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if cmd == "version" {
+                thread::sleep(Duration::from_millis(1_500));
+            }
+        });
+        let mut s = syncer(&rt, vec![a, b]);
+        s.sync_headers().map_err(|e| e.msg).unwrap();
+        assert_eq!(s.chain.unwrap().tip_height(), 3_685_784);
     }
 
     #[test]
