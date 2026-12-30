@@ -9,7 +9,7 @@ histories, answers from another branch, shared last pieces, header turns, first 
 tables), 2026-12-30
 
 Source, as git object ids (compare with: git ls-tree HEAD)
-  zwitness-core    dbfef23231d1cb5ae0339eabdb3a58049d3453d0
+  zwitness-core    584f74f956273ad80dfed0b3865925741851efc0
   zwitness-p2p     e9d404a566e1aa85497738ba80249f3bb11da9a6
   zwitness-proxy   7ca42d00f6dae695e9589d481b01093ef4fcd243
   tools            48b4174207b03ac52da54571379d2a23de6143a0
@@ -179,8 +179,10 @@ Orchard and Ironwood roots in 187,709 blocks. That is needed, because nothing re
 hash, Sinsemilla, doubles a point for each of the 52 words of its message. orchard 0.17.0 has tables that make
 these doublings unnecessary (feature runtime-precomputation, sinsemilla 0.2.1), and leaves them off. They
 are on now. What is checked, the data on disk and what is asked from others did not change. orchard warns
-that incoming viewing keys would be derived with table reads at secret places; zwitness has no viewing or
-spending keys, and only public tree nodes are hashed.
+that incoming viewing keys would be derived with table reads at secret places. The tables also serve note
+commitments; zwitness computes neither, has no viewing or spending keys, and hashes only public tree nodes.
+Read in the sources of orchard 0.17.0 (commit 5fa324e3, README and CHANGELOG) and sinsemilla 0.2.1 (commit
+24a7c5ab). A program that uses zwitness-core gets the tables too; see the start of zwitness-core/src/lib.rs.
 Restarts on one copy of a data directory, 187,709 blocks, 187,710 headers; a peer on the same machine that
 has no newer header; no server, so none is asked. 5 restarts each, in turn; number and aims were set before.
 Seconds until blocks are given out, median (least to most):
@@ -196,8 +198,11 @@ Nothing was written to disk, and the data files stayed the same. The aims were: 
 more memory. The last one was missed: 29 MB more at the highest point, 39 MB more afterwards. Counters of the
 allocator show 1,541 MB and 1,544 MB in use at the end, so the program itself needs about 3 MB more, the size
 of the tables. With glibc told to place large blocks always in the same way (MALLOC_MMAP_THRESHOLD_), the
-two versions had 1,835 and 1,834 MB, and 1,634 MB both afterwards, one run each. Three restarts of ed2522e on
-mainnet had 1,819 to 1,848 MB. Making the tables before any thread starts changed nothing.
+two versions had 1,835 and 1,834 MB, and 1,634 MB both afterwards, one run each. That only looks for the
+cause; what a user sees by default is the table above. The aim stays missed: the 29 MB and 39 MB were
+accepted in exchange for the shorter restart, after the result was known. Three restarts of ed2522e on
+mainnet had 1,819 to 1,848 MB. Making the tables before any thread starts changed nothing. The version with
+tables was not measured on mainnet.
 Results: both versions gave the same roots, sizes, finished subtrees and history roots for every block, byte
 for byte. A new test compares 480 hashes with the definition in the specification, computed without tables,
 one at a time and in batches; it does not compile when the tables are off.

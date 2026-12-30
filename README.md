@@ -145,6 +145,11 @@ threads that also ran a Zcash node. A first sync depends mostly on the peers: tw
 with earlier versions, took 175 s and 252 s for the first row, and 175 s and 275 s for the
 second. Such runs do not show which version is faster.
 
+Restarts have become shorter since then. With the same recorded data and local peers, five
+restarts each, the median went from 63 s to 43 s, and zwitness kept 39 MB more memory afterwards
+(29 MB more at the peak). This was not measured on mainnet, and the first start did not get
+measurably faster.
+
 [EVIDENCE.txt](EVIDENCE.txt) has all runs, how they were made and the test results.
 
 ## Layout

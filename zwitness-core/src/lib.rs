@@ -22,6 +22,13 @@
 //! Security rests on the hash functions Zcash itself relies on (SHA-256d for txids and the merkle
 //! tree of v4 transactions, BLAKE2b for ZIP 244/248 digests and ZIP 221 nodes) and on the trusted
 //! checkpoint. This crate does not add cryptographic assumptions of its own.
+//!
+//! This crate turns on the feature `runtime-precomputation` of `orchard`: lookup tables, kept until
+//! the process ends, for the Sinsemilla hash. Here they are used for the nodes of the Orchard and
+//! Ironwood trees, which are public. Cargo joins the features of all users of a crate, so a program
+//! that depends on this one gets the tables in all its uses of `orchard`, also when it derives
+//! incoming viewing keys: the table entries read then depend on the secret `nk`. The README of
+//! `orchard` 0.17.0 advises against the feature on hardware signers and where memory is scarce.
 
 pub mod chain;
 pub mod compact;
