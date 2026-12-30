@@ -26,6 +26,8 @@ pub struct Peer {
     pub(crate) branch: Option<HeaderChain>,
     /// See [`Peer::has_more_headers`].
     pub(crate) more: bool,
+    /// See [`Peer::waited_for_headers`].
+    waited: Duration,
 }
 
 fn io_err(e: std::io::Error) -> Error {
@@ -67,6 +69,12 @@ impl Peer {
         self.more
     }
 
+    /// How long all answers with headers from this peer took to arrive, together. The time to
+    /// check them is not in it: that says nothing about the peer.
+    pub fn waited_for_headers(&self) -> Duration {
+        self.waited
+    }
+
     /// Connects and completes the version/verack handshake.
     pub fn connect(addr: SocketAddr, timeout: Duration) -> Result<Peer> {
         let stream = TcpStream::connect_timeout(&addr, timeout).map_err(io_err)?;
@@ -91,6 +99,7 @@ impl Peer {
             timeout,
             branch: None,
             more: false,
+            waited: Duration::ZERO,
         };
         peer.send(
             "version",
@@ -196,11 +205,13 @@ impl Peer {
 
     /// Up to 160 headers following the first locator hash the peer knows.
     pub fn get_headers(&mut self, locator: &[[u8; 32]]) -> Result<Vec<BlockHeader>> {
+        let t0 = Instant::now();
         self.send("getheaders", &codec::getheaders_payload(locator))?;
         let deadline = Instant::now() + self.timeout;
         loop {
             let (cmd, payload) = self.recv(deadline)?;
             if cmd == "headers" {
+                self.waited += t0.elapsed();
                 return codec::parse_headers(&payload);
             }
         }

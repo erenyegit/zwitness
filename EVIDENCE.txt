@@ -5,16 +5,21 @@ There are three versions in this file, the newest first. The parts about the old
 were written for those versions; only their headings were changed later.
 
 PART 0: THIS VERSION (health report, limits on checks, UTXO requests, rejected blocks, address
-histories, answers from another branch, shared last pieces), 2026-12-30
+histories, answers from another branch, shared last pieces, header turns), 2026-12-30
 
 Source, as git object ids (compare with: git ls-tree HEAD)
-  zwitness-core    382d9478bd2fa6e589e23d90e1027eac41520dc6
-  zwitness-p2p     7e4364102b38740978dc37c03f8cac703e0dae14
-  zwitness-proxy   73284ff8eca158a4ba0a4e88091a0934561ae37c
+  zwitness-core    dec17ddd0019a313d7e59ab43b0a10f529a2805a
+  zwitness-p2p     e9d404a566e1aa85497738ba80249f3bb11da9a6
+  zwitness-proxy   707b42bf50aae9a2f1240c7773a29119f6534ecd
   tools            48b4174207b03ac52da54571379d2a23de6143a0
   Cargo.lock       866365207882be241bfa0f8da6c4f4f689d0a1cc
   .github          35d6b92d61fcb8c9d3fa0dc164d6973aeeaad6fd
 Each result below names what it was made with if that is an earlier version:
+  9951e14   the version with the header turns before one search at a time and before tests ended their
+            threads; its program,
+            12d4dc972dc57d97a719914f473154a1df53d47635198538c5d2a16c3a31ac2f
+  9526113   the version before the header turns changed; its program, built from 62dfd4e, whose code is
+            the same, 621444380f84c2dcb2918022cafa9f7d8222a872c7000e29890d234d20e6e339
   1f4d508   the version before two peers shared the last pieces of a range; its program:
             669d0600352365c39a209859131e12732496b4b9d667571f2ee0b77980c9f9d7
   1a911a4   this version before hashes were compared as bytes and the depth limit was described anew
@@ -34,14 +39,14 @@ Same machine and compilers as in part 1. The rules that decide whether data is r
 since part 1, apart from which UTXO requests are refused. Cargo.lock has three more crates
 (zcash_address, f4jumble, tinyvec), zwitness-core has a function that recognises post-quantum addresses
 and one that only tests are built with (history::inside_epoch), and zwitness-p2p remembers whether a
-peer had more headers.
+peer had more headers and how long its answers took.
 
 Tests and checks
-- 184 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
+- 190 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
   clippy with -D warnings (1.100.1 and 1.91.0) and doc with -D warnings gave no warnings.
 - The steps of .github/workflows/checks.yml were run on the machine above from a clean clone with
   empty Rust and cargo directories, without network after the download step, and passed. That was
-  before thirty-one tests were added and nine changed. This is not a run on GitHub: those are shown there,
+  before thirty-seven tests were added and nine changed. This is not a run on GitHub: those are shown there,
   at the commit and the pull request, and are not repeated here.
 - [04803c5, not repeated] 16 trials in which one rule of the health report and of the limits was removed
   or changed on purpose: a test failed in each. At first one was missed (turns given in order of
@@ -77,6 +82,64 @@ not changed. Bytes are those of the TCP connections, TLS included, IP and TCP he
   restart, 3 times       62.5, 58.2 and 57.0 s until ready, 247 to 286 s of CPU, 0.1 MB received
 The README's figures are from another version, day and range, and with other peers. The two runs do not
 show which version is faster.
+
+Which peer the headers come from [test]
+In commit 9526113 and before, every connected peer got turns of 5 seconds, a slow one as long as a fast one,
+and new peers were looked for only at the start of a round. The whole first header sync is one round. Now
+every peer is asked one question in a pass, the one that brought the most headers per second of waiting goes
+on for 5 seconds, and new peers are looked for during a long sync while fewer than the target are connected.
+A peer with another branch still gets a whole turn. Every header is checked as before, and the sync still
+ends only when every connected peer was asked and none has more.
+32,000 recorded mainnet headers from 3,543,405, sent by fake peers on the same machine: a fast peer answers
+after 0.1 s, a slow one after 0.5 s, a very slow one after 2.5 s. The late peer comes after 8 s. 5 runs of
+each line, old and new at the same time, four lines at once; the number of runs was fixed before. All runs
+are counted and none had an error. In each one the stored chain was byte for byte the recorded one. The new
+program is that of 9951e14; this version is compared with it below.
+                                          seconds, median (all)
+                                          old                       new
+  one fast peer                           22.7 (22.5 to 27.9)       23.2 (22.8 to 27.9)
+  two slow, one fast                      47.3 (43.7 to 59.0)       33.3 (30.0 to 33.5)
+  seven slow, one fast                    80.3 (60.3 to 113.2)      44.6 (44.1 to 44.9)
+  two very slow, one fast                 82.1 (58.6 to 114.9)      60.8 (58.1 to 70.1)
+  three fast                              24.2 (23.5 to 25.8)       24.2 (23.1 to 25.8)
+  two slow                                105.4 (104.5 to 107.7)    105.5 (104.3 to 108.4)
+  a silent and a fast one                 32.9 (32.8 to 41.4)       34.6 (32.5 to 41.0)
+  one breaks off, one fast                25.9 (24.3 to 32.9)       25.8 (24.2 to 33.0)
+  one sends a wrong header, one fast      25.8 (23.8 to 26.1)       25.8 (23.7 to 26.1)
+  two slow, a fast one comes later        105.0 (104.7 to 105.8)    47.5 (46.9 to 48.1)
+Each run took 47.6 MB, 47.9 MB with the wrong header, the same for old and new. The new program asked at most
+two questions more in the median, and made one connection more where the late peer is. Memory (102 MB) and
+CPU time did not change clearly.
+The aim set before was: two slow peers and a fast one take at most twice as long as the fast one alone. It is
+met here (1.4 times). It is not met with the very slow peers (2.6 times), and it is not a promise: a pass
+costs one answer of every connected peer. Nothing is gained when all peers are equal or slow.
+Without the search during the sync, the line with the late peer took 112.0 s (109.7 to 112.8) and with it
+57.5 s (51.3 to 57.8); two slow and one fast took the same with and without. 5 runs each, at another time than
+the table.
+An earlier version of the change was stopped after 135 runs: it looked for a peer that had been silent again
+and again in the same sync, and the line with the silent peer took 76.8 s instead of 36.0 s (medians). A
+peer that failed is now left out until the next round. That trial also ended early because the measuring
+tool itself ran out of open files.
+6 trials in which one of the rules was removed or changed: a test failed in each. A first form of the change
+counted the time to check headers as part of a peer's speed; on a busy machine a slow peer could then look
+like the fastest one, and a test failed now and then. After that was changed the new tests passed 48 times
+in a row on the same busy machine.
+A search for peers can take 20 s and more with silent addresses, and in 9951e14 a new one could begin every
+15 s while another was under way: in a test four ran at once. Now there is one at a time during a sync; the
+test fails without that. This version against 9951e14, the same rig, 5 runs each, five lines, median
+seconds:
+                                          9951e14                   this version
+  one fast peer                           21.6 (21.5 to 22.2)       21.6 (21.4 to 22.2)
+  two slow, one fast                      28.2 (26.5 to 28.7)       28.1 (26.5 to 28.6)
+  two very slow, one fast                 50.6 (50.4 to 50.7)       50.6 (50.4 to 50.7)
+  a silent and a fast one                 31.9 (31.6 to 33.4)       32.1 (21.5 to 33.5)
+  two slow, a fast one comes later        45.3 (45.0 to 46.8)       45.4 (45.1 to 46.7)
+The machine was less busy than for the table above, so the two tables are not to be compared. Program of this
+version: 6756d7a1dba39b2c7aa8a4cfe30e7f6da47ad3da7b174273a6a597b398dbdb0a.
+[9951e14, not repeated] One run on mainnet from NU8, 2026-12-30, with a new data directory and a new, empty
+wallet, to see that it works; it says nothing about the gain: ready after 62 s, wallet synced to 3,729,741
+in 44 s. At height 3,729,745 the wallet and one synced directly had 44,746 equal block rows, 204 equal
+checkpoints in each pool and the same roots (tools/wallet_gate.py).
 
 Two peers share the last pieces of a range [test]
 When no piece of 64 blocks is left to hand out, a second peer is given a piece that is still under way.
@@ -147,6 +210,15 @@ machine; that happened once. They were seen to use up to 838, and up to 822 befo
 The cause was that nothing ended the syncers and fake peers of a finished test. In one run of the end-to-end
 tests, 12 at a time, 784 files were open after 72 tests; now that they end with their test it was 254, and
 never more than 273 when looked at after every sixth test (one run).
+Measured again with the process kept open for 25 s after its last test, the same 81 end-to-end tests and the
+limit of 1,024, 3 runs with 6 tests at a time and one with one at a time:
+                                          most while tests ran      after the last test
+  9526113                                 774 to 776, serial 752    732, and still 732 after 24 s
+  23f01ae, 3 runs more                    174 to 200, serial 80     9 to 29, and 7 after 5 s
+  this version                            188 to 197, serial 80     9 to 28, and 7 after 5 s
+The 7 are the 3 of the process itself and 4 listeners of fake peers in two tests that have no async runtime:
+nothing tells those to end. A syncer looks at its stop flag between rounds only, and the thread that answers
+pings once more after its 5 s sleep, so a test's connections can stay open for some seconds after it.
 
 UTXO requests for addresses that are not supported [test]
 In commit 0576b86 and before, such a request went to the server, and only the answer was looked at. With

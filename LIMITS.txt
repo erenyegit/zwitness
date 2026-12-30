@@ -67,9 +67,14 @@ START
 - A reorg is different: the headers changed, and the height given out may go back with them.
 
 PEERS
-- New peers are looked for once in each sync round, and the first header sync is one round. If it
-  starts with few or slow peers it stays with them: in one run two slow peers took 434 s where an
-  earlier run with more peers took 159 s.
+- Headers come over one connection at a time. In a long header sync every peer is asked one question,
+  then the fastest one goes on for 5 seconds, and so on until nobody has more. A peer that needs seconds
+  for each answer costs that time in every pass, and a silent one its timeout of 10 s once.
+- While fewer than 8 peers are connected, new ones are looked for again during a long header sync, at
+  most once in the time between two rounds (--poll-secs) and one such search at a time. When 8 are
+  connected, slow ones are not replaced.
+- The first header sync begins when every connection attempt of the first search has ended, which can
+  take the 10 s timeout and more.
 
 TIME
 - A peer is asked for no more headers after 5 seconds of its turn. This is a budget looked at between

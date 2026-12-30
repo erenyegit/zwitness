@@ -30,6 +30,8 @@ pub struct PeerPool {
     source: PeerSource,
     target: usize,
     timeout: Duration,
+    /// held by the search of [`PeerPool::refill_except`] under way
+    searching: Mutex<()>,
 }
 
 impl PeerPool {
@@ -44,6 +46,7 @@ impl PeerPool {
             source,
             target,
             timeout,
+            searching: Mutex::new(()),
         }
     }
 
@@ -148,6 +151,19 @@ impl PeerPool {
 
     /// Connects new peers in parallel until `target` are connected or candidates run out.
     pub fn refill(&self) -> usize {
+        self.search(&[])
+    }
+
+    /// [`Self::refill`] without the addresses in `avoid`, unless such a search is still under
+    /// way: with silent addresses one can take longer than the time until the next is due.
+    pub fn refill_except(&self, avoid: &[SocketAddr]) -> usize {
+        let Ok(_one) = self.searching.try_lock() else {
+            return 0;
+        };
+        self.search(avoid)
+    }
+
+    fn search(&self, avoid: &[SocketAddr]) -> usize {
         if self.connected() >= self.target {
             return 0;
         }
@@ -167,6 +183,7 @@ impl PeerPool {
                 .into_iter()
                 .filter(|a| {
                     !g.in_use.contains(a)
+                        && !avoid.contains(a)
                         && (!g.tried.contains_key(a) || matches!(self.source, PeerSource::Fixed(_)))
                 })
                 .take(48)
@@ -194,5 +211,47 @@ impl PeerPool {
             }
         }
         added
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::time::{Duration, Instant};
+
+    use super::PeerPool;
+    use crate::PeerSource;
+
+    /// A search can take longer than the time until the next one is due.
+    #[test]
+    fn one_search_for_peers_at_a_time() {
+        // takes connections and never says a word
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        silent.set_nonblocking(true).unwrap();
+        let source = PeerSource::Fixed(vec![silent.local_addr().unwrap()]);
+        let pool = PeerPool::new(source, 8, Duration::from_secs(2));
+        let ended = AtomicUsize::new(0);
+        let mut held = Vec::new();
+        std::thread::scope(|s| {
+            let search = || {
+                pool.refill_except(&[]);
+                ended.fetch_add(1, SeqCst);
+            };
+            s.spawn(search);
+            let t0 = Instant::now();
+            while held.is_empty() && t0.elapsed() < Duration::from_secs(1) {
+                held.extend(silent.accept());
+            }
+            // the first one still waits for an answer
+            for _ in 0..3 {
+                s.spawn(search);
+            }
+            while ended.load(SeqCst) < 3 && t0.elapsed() < Duration::from_millis(1_500) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            held.extend(std::iter::from_fn(|| silent.accept().ok()));
+            assert_eq!((held.len(), ended.load(SeqCst)), (1, 3));
+        });
     }
 }

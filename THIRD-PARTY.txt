@@ -26,9 +26,10 @@ PRIOR-WORK.txt. A text search does not prove where code comes from, and no simil
 made.
 
 TEST DATA (zwitness-core/tests/fixtures)
-Public Zcash mainnet data recorded on 2026-12-26, the files with 3684988 and 3684989 on 2026-12-29. No
-wallet data.
+Public Zcash mainnet data recorded on 2026-12-26, the files with 3684988 and 3684989 on 2026-12-29 and
+headers_more.bin on 2026-12-30. No wallet data.
   headers.bin, headers_long.bin     raw block headers from P2P peers, from height 3,685,000
+  headers_more.bin                  the 474 headers after those of headers_long.bin
   full_HEIGHT.bin                   full blocks from P2P peers
   compact.bin                       compact blocks from zec.rocks
   treestate_3684999.json            tree state before NU8, from zec.rocks
