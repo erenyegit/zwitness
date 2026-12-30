@@ -60,6 +60,35 @@ Tests and checks
   a test was added.
 - [9dbbdc1] The tests of that version were repeated 4 times on two processor cores: no failure.
 
+What this version costs, source of commit ed2522e [one run on mainnet, 2026-12-30]
+A new data directory from NU7 and new, empty wallets: zcash-devtool 952200c3, view-only, birthday
+3,543,405, server zec.rocks, peers from the DNS seeders. The program had counters added for this, 1.97.1,
+--release --locked, 3cb2979b5d42a62b4291883510e3e38cbfb08f5faf287fd0c980b66262a3668c; what it does was not
+changed. The steps, times allowed and number of runs were written down before. The steps ran one after the
+other in the order below. The machine of part 1 also ran a Zcash node; its load was 4 to 9 of 12 threads,
+this program included. System caches were not cleared. MB are those of the TCP connections as below.
+  preparation            115.7 s, 333 s of CPU, 279 MB from peers, 224 MB from the server, tip 3,731,078
+    headers              53 s in 1,179 requests, nearly all from one fast peer
+    blocks and trees     62 s: compact blocks 11 s, trees and history 47 s
+    first question       0.875 s after the start, 4 ms after the first handshake
+  first wallet sync      255.3 s, 178 s of CPU, 3,452 MB from peers, 145 MB passed on; 187,674 blocks
+    not used             84 MB in 1,655 blocks that came twice; no request for blocks failed
+  a new wallet later     129.0 s, 8 s of CPU, 0.4 MB received, 145 MB passed on
+  the wallet directly    79.3 s, 149 MB received by the wallet
+  4 minutes at the tip   10 new blocks, 4 syncs of 0.78, 0.22, 0.79 and 0.63 s, 1.7 s of CPU, 0.5 MB
+  restart, 3 times       64.4, 47.9 and 79.7 s until ready, 285, 250 and 355 s of CPU, under 1 MB received
+    of that              7 to 9 s for reading the files and checking the headers again, 2 to 12 s until the
+                         peers had no newer header, 38 to 58 s for blocks, trees and history
+  memory                 highest 1.84 GB, 1.65 GB twenty seconds after the first sync and at the end; after a
+                         restart 1.82 to 1.85 GB and 1.61 to 1.65 GB. Of the 1.65 GB about 0.29 GB were freed
+                         by the program but kept by the allocator
+  written to disk        560 MB; the data directory has 559 MB
+Every wallet sync ended at the first try. A first start of this test measured nothing, because the program
+was missing. Restart times differ much from one to the next; the cause of that was not looked for.
+This is one run. The runs below are of other versions, days and peers, and the difference to them does not
+show which version is faster. What the last change saves was measured with recorded headers only: about 10 s
+when one address does not answer, nothing when all do (see "The first question for headers").
+
 Where the time and data of a first sync go, version 1f4d508 [one run on mainnet, 2026-12-29]
 A new data directory from NU7 and a new, empty wallet: zcash-devtool 952200c3, view-only, birthday
 3,543,405, up to 3,729,187, 185,783 blocks. The program had counters added for this; what it does was
@@ -83,8 +112,6 @@ not changed. Bytes are those of the TCP connections, TLS included, IP and TCP he
                          on to the wallet; directly the wallet received 147 MB. If zwitness runs on another
                          machine, those 144 MB cross the network too
   restart, 3 times       62.5, 58.2 and 57.0 s until ready, 247 to 286 s of CPU, 0.1 MB received
-The README's figures are from another version, day and range, and with other peers. The two runs do not
-show which version is faster.
 
 Which peer the headers come from [test]
 In commit 9526113 and before, every connected peer got turns of 5 seconds, a slow one as long as a fast one,

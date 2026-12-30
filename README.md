@@ -120,34 +120,30 @@ See [SCOPE.txt](SCOPE.txt) and [LIMITS.txt](LIMITS.txt) for the full picture.
 ## What it costs
 
 The extra checks take time, bandwidth and memory. This is one run on mainnet with an empty
-wallet, from NU7 activation (height 3,543,405), about 186,000 blocks:
+wallet, from NU7 activation (height 3,543,405), about 188,000 blocks:
 
 | | Time | zwitness downloads | zwitness sends to the wallet |
 |---|---:|---:|---:|
-| First start, before a wallet can sync | 175 s | 0.50 GB | – |
-| First wallet sync | 175 s | 3.44 GB | 0.14 GB |
-| Another new wallet, same blocks | 107 s | under 1 MB | 0.14 GB |
-| Following the chain, per sync | 0.4 to 0.7 s | 0.24 MB for 13 blocks | 0.6 MB in 4 syncs |
-| Restart with stored data | 57 to 113 s | under 1 MB | – |
+| First start, before a wallet can sync | 116 s | 0.50 GB | – |
+| First wallet sync | 255 s | 3.45 GB | 0.14 GB |
+| Another new wallet, same blocks | 129 s | under 1 MB | 0.14 GB |
+| Following the chain, per sync | 0.2 to 0.8 s | 0.5 MB for 10 blocks | 0.6 MB in 4 syncs |
+| Restart with stored data, 3 times | 48 to 80 s | under 1 MB | – |
 
-For comparison, the same wallet synced directly with the server in 89 s and received 0.15 GB.
+For comparison, the same wallet synced directly with the server in 79 s and received 0.15 GB.
 
 - **The first two rows add up.** The wallet can start once the preparation is done. Later
   wallets reuse the checks, but the blocks still travel from zwitness to the wallet. If
   zwitness runs on another machine, that is network traffic too.
-- **Processor time** is not the time you wait, because several cores work at once: 387 s for
-  the preparation, 110 s for the first wallet sync and 250 to 470 s for a restart.
-- **Memory and disk.** zwitness used up to 1.84 GB in this run and 2.02 GB in the one before,
-  and stored 555 MB. These are observations, not limits.
+- **Processor time** is not the time you wait, because several cores work at once: 333 s for
+  the preparation, 178 s for the first wallet sync and 250 to 355 s for a restart.
+- **Memory and disk.** zwitness used up to 1.85 GB, kept 1.65 GB while it was idle, and stored
+  559 MB. An earlier version reached 2.06 GB. These are observations, not limits.
 
-The run was made on 2026-12-30 with the program of commit 62dfd4e. The restart times are from
-ten starts of this version and the one before it. A first sync depends mostly on the peers: a
-day earlier the previous version took 252 s and 275 s for the first two rows.
-
-Since commit 62dfd4e two peers share the last pieces of a range instead of both sending them.
-With recorded blocks on one machine, 15,000 blocks with many large ones took 28 s instead of
-57 s, and 10,000 mostly small ones 7.0 s instead of 7.4 s. The two versions were not compared
-side by side on mainnet. The preparation and restarts did not change.
+The run was made on 2026-12-30 with the source of commit ed2522e, on a Linux machine with 12
+threads that also ran a Zcash node. A first sync depends mostly on the peers: two earlier runs,
+with earlier versions, took 175 s and 252 s for the first row, and 175 s and 275 s for the
+second. Such runs do not show which version is faster.
 
 [EVIDENCE.txt](EVIDENCE.txt) has all runs, how they were made and the test results.
 

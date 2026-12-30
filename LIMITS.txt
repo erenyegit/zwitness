@@ -9,8 +9,8 @@ RESOURCES
   fewer when fewer peers are connected. These numbers are first values, not tuned ones, and there is
   no option for them yet.
 - There is no limit on memory. The limits above are on work, not on bytes, and the blocks in a piece
-  can be large. The highest values seen in four first syncs with one wallet were 1.76 to 2.06 GB, and
-  1.84 GB after a restart.
+  can be large. The highest values seen in five first syncs with one wallet were 1.76 to 2.06 GB, and
+  1.85 GB after a restart.
   They are observations, not bounds: other runs can need more.
 - Not limited: requests that need no check, connections, the amount of data served, and how long a
   request that has a place waits for its turns.
