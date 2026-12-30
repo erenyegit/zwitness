@@ -295,6 +295,28 @@ fn another_tx(raw: &[u8], h: u32) -> Vec<u8> {
         .expect("a byte that changes a txid and nothing else")
 }
 
+/// A flag that is set when the test's runtime ends, and then `wake` is called. The tests share one
+/// process: a syncer or a fake peer that goes on after its test keeps its connections open.
+fn ends_with_the_test(wake: impl FnOnce() + Send + 'static) -> Arc<AtomicBool> {
+    struct End<F: FnOnce()>(Arc<AtomicBool>, Option<F>);
+    impl<F: FnOnce()> Drop for End<F> {
+        fn drop(&mut self) {
+            self.0.store(true, SeqCst);
+            (self.1.take().unwrap())();
+        }
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    // a runtime drops its tasks when it ends; a test without one has no such end
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let end = End(stop.clone(), Some(wake));
+        rt.spawn(async move {
+            let _end = end;
+            std::future::pending::<()>().await
+        });
+    }
+    stop
+}
+
 fn fake_peer() -> SocketAddr {
     fake_peer_kind(PeerKind::Honest).0
 }
@@ -305,8 +327,13 @@ fn fake_peer_kind(kind: PeerKind) -> (SocketAddr, Arc<AtomicUsize>) {
     let addr = listener.local_addr().unwrap();
     let count = Arc::new(AtomicUsize::new(0));
     let c = count.clone();
+    // the listener waits for a connection: it gets one, to see that it is to end
+    let stop = ends_with_the_test(move || drop(std::net::TcpStream::connect(addr)));
     thread::spawn(move || {
         for s in listener.incoming() {
+            if stop.load(SeqCst) {
+                return;
+            }
             let Ok(s) = s else { continue };
             let c = c.clone();
             thread::spawn(move || serve_peer(s, kind, c));
@@ -1225,7 +1252,8 @@ async fn start_full(
         tokio::runtime::Handle::current(),
         client.clone(),
     );
-    thread::spawn(move || syncer.run());
+    let stop = ends_with_the_test(|| ());
+    thread::spawn(move || syncer.run_until(stop));
     let svc = CompactTxStreamerServer::new(ProxyService::new(shared, client));
     if !tls {
         let proxy = serve(svc).await;
@@ -1367,7 +1395,8 @@ async fn start_peers_valve(
         tokio::runtime::Handle::current(),
         client.clone(),
     );
-    thread::spawn(move || syncer.run());
+    let stop = ends_with_the_test(|| ());
+    thread::spawn(move || syncer.run_until(stop));
     let svc = CompactTxStreamerServer::new(ProxyService::new(shared.clone(), client));
     let proxy = serve(svc).await;
     (
