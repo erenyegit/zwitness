@@ -156,6 +156,10 @@ their compact encoded form. The median restart did not get longer, but this chan
 it faster: serving a block takes more processor time, and going back after a reorg takes 0.1 to
 0.6 s more. This was not measured on mainnet either, and the table above is from before it.
 
+One thread now opens the stored blocks at a restart, where each piece of 1,000 had its own. In the
+same kind of restart, five each, that took the memory once ready from 1,228 to 1,120 MiB. The
+time did not change measurably. This too is recorded data only.
+
 [EVIDENCE.txt](EVIDENCE.txt) has all runs, how they were made and the test results.
 
 ## Layout

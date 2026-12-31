@@ -25,6 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -205,34 +206,75 @@ fn caught_up(
 #[derive(Default)]
 struct DiskBlocks {
     blocks: VecDeque<Arc<PackedBlock>>,
-    /// Blocks being opened on another thread.
-    ahead: Option<Ahead>,
+    /// Opens the blocks that come next, from the first call that has some until the last one.
+    opener: Option<Opener>,
 }
 
-type Ahead = (
-    Vec<Arc<PackedBlock>>,
-    thread::JoinHandle<VecDeque<CompactBlock>>,
-);
+/// One thread that opens a piece of blocks at a time. A thread for each piece would allocate in
+/// whichever of the allocator's arenas is unused at that moment, and each of those keeps the room
+/// afterwards. The thread ends when this is dropped, or after the piece it is at then.
+struct Opener {
+    pieces: SyncSender<Vec<Arc<PackedBlock>>>,
+    opened: Receiver<VecDeque<CompactBlock>>,
+    /// The piece that was sent and whose answer was not taken yet.
+    ahead: Option<Vec<Arc<PackedBlock>>>,
+}
+
+impl Opener {
+    fn start() -> Self {
+        let (pieces, todo) = sync_channel::<Vec<Arc<PackedBlock>>>(1);
+        let (done, opened) = sync_channel(1);
+        thread::spawn(move || {
+            for piece in todo {
+                let blocks = open(&piece);
+                drop(piece);
+                if done.send(blocks).is_err() {
+                    return;
+                }
+            }
+        });
+        Opener {
+            pieces,
+            opened,
+            ahead: None,
+        }
+    }
+
+    /// Begins with the next piece. The answer to the one before must have been taken.
+    fn open(&mut self, piece: Vec<Arc<PackedBlock>>) {
+        assert!(self.ahead.is_none());
+        self.pieces.send(piece.clone()).expect("ends after this");
+        self.ahead = Some(piece);
+    }
+
+    /// The piece it was given, packed and open.
+    fn take(&mut self) -> Option<(Vec<Arc<PackedBlock>>, VecDeque<CompactBlock>)> {
+        let piece = self.ahead.take()?;
+        Some((piece, self.opened.recv().expect("opens what was packed")))
+    }
+}
+
+fn open(blocks: &[Arc<PackedBlock>]) -> VecDeque<CompactBlock> {
+    blocks.iter().map(|b| b.open()).collect()
+}
 
 impl DiskBlocks {
     /// The first `n` blocks, packed and open. They stay here until [`Self::stored`]. Up to `then`
     /// blocks after them are opened meanwhile, for the next call.
     fn next(&mut self, n: usize, then: usize) -> (Vec<Arc<PackedBlock>>, VecDeque<CompactBlock>) {
-        fn open(blocks: &[Arc<PackedBlock>]) -> VecDeque<CompactBlock> {
-            blocks.iter().map(|b| b.open()).collect()
-        }
         let packed: Vec<_> = self.blocks.iter().take(n).cloned().collect();
         let same = |a: &[Arc<PackedBlock>]| {
             a.len() == packed.len() && a.iter().zip(&packed).all(|(a, b)| Arc::ptr_eq(a, b))
         };
-        let opened = match self.ahead.take() {
-            Some((a, t)) if same(&a) => t.join().expect("opens what was packed"),
+        let opened = match self.opener.as_mut().and_then(Opener::take) {
+            Some((a, blocks)) if same(&a) => blocks,
             _ => open(&packed),
         };
         let after: Vec<_> = self.blocks.iter().skip(n).take(then).cloned().collect();
-        if !after.is_empty() {
-            let a = after.clone();
-            self.ahead = Some((after, thread::spawn(move || open(&a))));
+        if after.is_empty() {
+            self.opener = None;
+        } else {
+            self.opener.get_or_insert_with(Opener::start).open(after);
         }
         (packed, opened)
     }
@@ -2097,7 +2139,7 @@ mod tests {
         let packed = (0..12).map(|h| Arc::new(PackedBlock::new(&block(h)).unwrap()));
         let mut disk = DiskBlocks {
             blocks: packed.collect(),
-            ahead: None,
+            opener: None,
         };
         // asked for, blocks that come, blocks opened ahead, stored of them
         for (n, then, comes, ahead, stored) in [
@@ -2110,18 +2152,69 @@ mod tests {
             let (packed, open) = disk.next(n, then);
             assert_eq!(open, comes.clone().map(block).collect::<Vec<_>>());
             assert!(packed.iter().map(|b| b.open()).eq(comes.map(block)));
-            let a = disk.ahead.as_ref().map_or(&[][..], |a| &a.0);
-            assert!(a.iter().map(|b| b.open()).eq(ahead.map(block)));
+            let a = disk.opener.iter().flat_map(|o| &o.ahead).flatten();
+            assert!(a.map(|b| b.open()).eq(ahead.map(block)));
             disk.stored(stored);
         }
         // everything was dropped meanwhile
         disk.stored(5);
         assert!(disk.blocks.is_empty());
-        // blocks opened ahead go with the rest
-        disk.blocks = [Arc::new(PackedBlock::new(&block(1)).unwrap())].into();
-        disk.next(0, 1);
-        assert!(disk.ahead.is_some());
-        disk.clear();
-        assert!(disk.blocks.is_empty() && disk.ahead.is_none());
+    }
+
+    /// The thread that opens blocks ahead ends with the queue, also with an answer nobody took,
+    /// and gives up the blocks it had.
+    #[test]
+    fn the_opener_ends_with_the_queue() {
+        use super::{DiskBlocks, PackedBlock};
+        use zwitness_core::compact::CompactBlock;
+        let all: Vec<Arc<PackedBlock>> = (0..9u64)
+            .map(|h| CompactBlock {
+                height: h,
+                hash: vec![h as u8; 32],
+                ..Default::default()
+            })
+            .map(|b| Arc::new(PackedBlock::new(&b).unwrap()))
+            .collect();
+        let queue = || DiskBlocks {
+            blocks: all.iter().cloned().collect(),
+            opener: None,
+        };
+        let only_ours = |what: &str| {
+            let end = std::time::Instant::now() + Duration::from_secs(20);
+            while all.iter().any(|b| Arc::strong_count(b) > 1) {
+                assert!(std::time::Instant::now() < end, "{what}: blocks still held");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        // dropped with a piece under way or waiting
+        {
+            let mut disk = queue();
+            drop(disk.next(3, 3));
+            assert!(disk.opener.as_ref().unwrap().ahead.is_some());
+            disk.clear();
+            assert!(disk.blocks.is_empty() && disk.opener.is_none());
+            only_ours("cleared");
+        }
+        // no more pieces come: the last answer does, then the thread is gone
+        {
+            let mut disk = queue();
+            drop(disk.next(3, 3));
+            let o = disk.opener.take().unwrap();
+            drop(o.pieces);
+            let wait = Duration::from_secs(20);
+            assert_eq!(o.opened.recv_timeout(wait).unwrap().len(), 3);
+            let gone = o.opened.recv_timeout(wait).unwrap_err();
+            assert_eq!(gone, mpsc::RecvTimeoutError::Disconnected);
+        }
+        // the end of the queue
+        {
+            let mut disk = queue();
+            drop(disk.next(5, 4));
+            disk.stored(5);
+            drop(disk.next(4, 0));
+            assert!(disk.opener.is_none());
+            disk.stored(4);
+            only_ours("read to the end");
+        }
     }
 }
