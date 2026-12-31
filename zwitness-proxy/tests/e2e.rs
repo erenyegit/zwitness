@@ -5677,6 +5677,43 @@ async fn start_before_nu8_pieces(
     (w, shared)
 }
 
+/// Reproduction, not a check of what should be. No peer has the block that checks the end of the
+/// epoch. The first round stores the blocks before it, asks both peers and drops them, and then
+/// its last check waits 30 s for a peer, while nobody looks for one. The next round fails in its
+/// first check and ends at once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "shows a wait that is known, 30 s"]
+async fn a_round_without_peers_waits_30_s() {
+    let held: &'static HeldBack = Box::leak(Box::default());
+    held.height.store(H0, SeqCst);
+    let (_w, shared) = start_before_nu8(Mode::Honest, held, None).await;
+    let tick = || tokio::time::sleep(std::time::Duration::from_millis(1));
+    while held.asked.load(SeqCst) == 0 || shared.peers.connected() > 0 {
+        tick().await;
+    }
+    let (dropped, asked) = (Instant::now(), held.asked.load(SeqCst));
+    let mut most = 0;
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let begin = Instant::now();
+        while shared.v.read().unwrap().last_error.is_none() {
+            if seen.is_empty() {
+                most = most.max(shared.peers.connected());
+            }
+            tick().await;
+        }
+        let e = shared.v.write().unwrap().last_error.take().unwrap();
+        assert!(e.starts_with(&format!("commitment check of block {H0} not settled")));
+        seen.push((begin.elapsed().as_secs(), held.asked.load(SeqCst) - asked));
+    }
+    let all = dropped.elapsed().as_secs();
+    eprintln!(
+        "ROUND (seconds, asked since) first, next: {seen:?}, peers in the first: {most}, {all} s"
+    );
+    assert_eq!((seen[0], most), ((30, 0), 0));
+    assert!(seen[1].0 < 10 && seen[1].1 >= 1, "the next round");
+}
+
 /// Two proxies hold the same blocks in the same order, and the same of everything made from them.
 fn assert_same_blocks(a: &Shared, b: &Shared) {
     let (a, b) = (a.v.read().unwrap(), b.v.read().unwrap());

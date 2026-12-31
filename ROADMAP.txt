@@ -88,5 +88,38 @@ developers can use to check chain data on their own. Order and dates can change.
    Done when   for b: a measurement of size and time for the same range, and a written comparison of
                what is trusted before and after. No protocol is proposed before that.
 
+9. NO WAIT FOR A PEER THAT NOBODY LOOKS FOR (reproduced on b19d320, not changed)
+   Seen        a round stores blocks up to the end of an epoch. No connected peer has the block that checks
+               that end, so the check asks and drops all of them. The round then waits 30 s with nobody connected.
+   Cause       round_inner calls check_commitments, fetch_blocks (which calls it at the end of an epoch) and
+               check_commitments again. The second call has the same question and an empty list of
+               asked peers. With that list empty PeerPool::wait_for does not look whether anybody is connected,
+               and take_first waits its full 30 s. The syncer looks for peers only in sync_headers, at the
+               beginning of a round.
+   Effect      once for each time it happens: the next round fails in its first check and ends at once. No wrong
+               result, and nothing unchecked is served; the next try only comes 30 s later.
+   Needless    the wait while nobody is connected and no search for peers is under way. Not needless: the wait for
+               a peer that is busy, and for one that a search under way can still bring. Such a search can
+               come from a wallet's full-block check.
+   Shown by    two tests that are not run by default: a_check_without_peers_waits_for_one (30 s without a peer;
+               3 s if somebody else's search brings one after 3 s) and a_round_without_peers_waits_30_s
+               (30 s in the round itself, no peer connected and none asked meanwhile; the next round at once)
+   Smallest    in check_commitments, before the first peer is taken: end with the same error as now if no search
+   change      is under way and nobody is connected, looked at in that order, because a search adds its peers before
+               it ends. PeerPool needs one method that says whether a search is under way. take_first
+               stays as it is for its other callers.
+   Costs       a search that a wallet begins during those 30 s would no longer be waited for in this round. Its
+               peer is used in the next one, after --poll-secs (15 s by default).
+   Not known   by reading only: the first check of a round should wait the same way when a proxy with stored
+               headers has no peers at all. That was not reproduced
+   Done when   - the round of the second test ends less than 2 s after its last peer was dropped, with the same
+                 error text and kind, and nothing is served that was not before
+               - a peer of a search that was under way before the check is still used in the same round, also if it
+                 connects just as the search ends (held by a gate in the test, not by a fixed time)
+               - a peer that connects later settles the check in the next round
+               - a busy peer is still waited for
+               - blocks stored before upstream broke off are still checked in the same round
+               - each of these tests fails when its rule is taken out, and all others pass unchanged
+
 NOT PLANNED
 A public server, a new network protocol, checking all consensus rules, and storing keys.

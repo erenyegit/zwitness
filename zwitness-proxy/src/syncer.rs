@@ -2040,6 +2040,36 @@ mod tests {
         shuffle.join().unwrap();
     }
 
+    /// Reproduction, not a check of what should be: every peer is dropped in one check, nobody
+    /// looks for new ones, and the next check waits for one all the same.
+    #[test]
+    #[ignore = "shows a wait that is known, 30 s"]
+    fn a_check_without_peers_waits_for_one() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut said = Vec::new();
+        // `late`: somebody else's search (a wallet's full-block check) brings a peer after 3 s
+        for late in [false, true] {
+            let (l, a) = listen();
+            let s = syncer(&rt, vec![a]);
+            let (pool, begin) = (&s.shared.peers, std::time::Instant::now());
+            assert_eq!(pool.connected(), 0);
+            thread::scope(|t| {
+                if late {
+                    send_headers(l, Duration::ZERO, Arc::default(), || ());
+                    t.spawn(|| {
+                        thread::sleep(Duration::from_secs(3));
+                        pool.refill();
+                    });
+                }
+                // as `check_commitments` asks for its first peer
+                let p = pool.take_first(&[], Duration::from_secs(30));
+                said.push((late, p.is_some(), begin.elapsed().as_secs()));
+            });
+        }
+        eprintln!("WAIT (late peer, got one, seconds): {said:?}");
+        assert_eq!(said, [(false, false, 30), (true, true, 3)]);
+    }
+
     /// A peer with another branch is not held to one question a pass: its branch must overtake
     /// ours within `MAX_BRANCH_LEN` headers, and ours goes on meanwhile.
     #[test]
