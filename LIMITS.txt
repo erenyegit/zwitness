@@ -80,10 +80,12 @@ PEERS
 - That is all it means: nobody the proxy was connected to had more. A peer in use for a full-block check
   is waited for only as long as the peer timeout. One that connects later, in a search begun during a
   long header sync, is asked in the next round if the last question has gone out by then.
-- The check of a block at the end of an epoch takes a peer that is free, waits up to 30 s for one that is busy or that
-  a search under way may bring, and does not wait when nobody is connected and no search is under way. A search
-  that begins after that moment is not foreseen: its peers are used in the next round (--poll-secs). The check of
-  the very first block has no such rule and can wait 30 s for nobody.
+- The check of the note commitments at the end of an epoch takes a peer that is free. For its first peer it waits up
+  to 30 s for one that is busy or that a search under way may bring, and does not wait when nobody is
+  connected and no search is under way. A search that begins after that moment is not foreseen: its peers are used
+  in the next round (--poll-secs). Once it has asked a peer, an older rule comes first: it ends when every
+  connected peer has been asked, also if a search is still under way. The check of the very first block does not have
+  the new rule and can wait 30 s for nobody.
 - There is one search at a time, with at most 48 connection attempts, whoever asks for it. A full-block
   check that finds no peer waits for the search under way and then for one of its own.
 

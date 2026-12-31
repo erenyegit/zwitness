@@ -106,8 +106,9 @@ some wallets round it down, see [SCOPE.txt](SCOPE.txt).
 - **Not supported:** post-quantum addresses (`tu1...`), transactions that still wait in the
   mempool, and the server's balance call for transparent addresses.
 - **Peers.** It needs at least one connected peer that follows the real network. When the last one is
-  lost during a sync round, a check that needs a peer now ends that round at once, where it could
-  wait 30 seconds for nobody. This is about that error only; it does not make a sync faster.
+  lost during the check of the note commitments at the end of an epoch, that check no longer waits
+  30 seconds although nobody is connected or being looked for. This is about that check only: the one
+  of the very first block still can wait like that. It does not make a sync faster.
 - **Privacy.** It does not add any. The server still sees transaction lookups, transparent
   addresses and the transactions you send.
 - **Local use.** It limits the expensive full-block checks, per connection and in total. It

@@ -448,6 +448,36 @@ mod tests {
         });
     }
 
+    /// The older rule comes first: once every connected peer is in `avoid`, or none is connected
+    /// and `avoid` is not empty, the wait ends, also while a search is under way.
+    #[test]
+    fn with_every_peer_tried_a_search_is_not_waited_for() {
+        let (tried, _asked, answer) = gated_peer();
+        answer.send(true).unwrap();
+        let (late, asked, answer_late) = gated_peer();
+        let pool = pool(vec![tried, late]);
+        std::thread::scope(|t| {
+            t.spawn(|| pool.refill_except(&[]));
+            asked.recv_timeout(LIMIT).unwrap();
+            let end = Instant::now() + LIMIT;
+            while pool.connected() == 0 {
+                assert!(Instant::now() < end, "the first peer never came");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let never = |_: &PeerPool| panic!("goes on waiting");
+            let one = pool.wait_first(&[tried], LIMIT, never);
+            let p = pool.take(Duration::ZERO).unwrap();
+            pool.drop_peer(p);
+            let none = pool.wait_first(&[tried], LIMIT, never);
+            let s = pool.searches.lock().unwrap();
+            let under_way = s.begun > s.ended;
+            drop(s);
+            answer_late.send(true).unwrap();
+            assert!(one.is_none() && none.is_none());
+            assert!(under_way, "the search was to last until here");
+        });
+    }
+
     #[test]
     fn a_search_that_begins_later_is_for_the_next_call() {
         let (addr, _asked, answer) = gated_peer();
