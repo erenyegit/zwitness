@@ -491,7 +491,7 @@ The test asked for a range of blocks, waited 300 ms, left, and wanted at least t
 then. Nothing made sure that the check had begun within that time. If it had not, the wallet leaves first, and
 the proxy is right to ask for nothing: 0. Shown by keeping both peers busy for 400 ms: the same line fails with the same 0.
 In 11 more runs of the old test on this machine the first block was asked for after 2 to 151 ms, and none failed: 2 alone, 4
-with all other tests beside it, 5 of these on one or two processor cores (the one on a single core was stopped by a limit
+with all other tests beside it, and 5 like that on one or two processor cores only (the one on a single core was stopped by a limit
 of 280 s before its other tests had ended). A check that finds no free peer looks again after 100 ms, and the syncer uses
 the same two peers every 200 ms, so a few such looks are enough to pass 300 ms. That did not happen in these runs. What held
 up the check in the failed run was not recorded, so that it was this is likely but not proven.
