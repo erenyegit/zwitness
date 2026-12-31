@@ -415,9 +415,10 @@ to most), and the median of the differences within the pairs:
     in use                             1,018.8 in all 4            1,018.8 in all 4
     free, but kept                     339 (332 to 357)            228 (228 to 229)           -110, all pairs
 Memory: 8.6 % less, and nearly the same in every run. What was set: at least 5 % less, and less in every pair.
-Time: no difference shown, which is not a gain. The limit was 5 % of the median. The 8 pairs gave 4.9 %, too close to go by,
-so the 12 were added, with their rule set before: 1.8 %, and 3.6 % for all 20, longer in 13. The differences go from 22 s
-less to 19 s more. The same work took 127 to 248 s of processor time from run to run, so the speed of the machine itself
+Time: no gain, and perhaps a small cost. Over all 20 pairs this version took longer in 13, and the median of the
+differences is +1.35 s, 3.6 % of the median time. The limit set before was 5 %. The 8 pairs gave 4.9 %, too close to go by,
+so the 12 were added, with their rule set before: 1.8 %. The rule was met, but that does not make 5 % an upper bound of the
+cost: the differences go from 22 s less to 19 s more, too much noise for that. The same work took 127 to 248 s of processor time from run to run, so the speed of the machine itself
 changed; a small cost could hide in that. One is seen: the part without the trees took longer in 16 of all 20 pairs,
 by 0.6 s in the median of the 12 and 0.2 s in that of the 8. Its cause was not looked into.
 Every wallet got all 187,696 blocks it asked for without an error, and the block files stayed the same. All that both
@@ -429,7 +430,11 @@ lost thread is waited for; a thread per piece, as before.
 The first form of this change, compared with d02e944 (5 restarts each): 1,228 and 1,120 MiB, 30.9 s and 30.0 s.
 What stays: 228 free in the allocator (10^6 bytes), 185 of it in the one arena where most of what is kept lies (counted
 with the first form). Whose pieces left that room was not looked into. Not measured: mainnet, the first
-preparation, another allocator, another glibc.
+preparation, another allocator, another glibc. The gain comes from how this allocator hands out memory, so it is
+not promised for any of them.
+An outside review built 96325e5 from a clean clone with 1.91.0: 208 tests passed, the one that only measures was
+left out, the list of files was right, the figures above fit the records of the runs, and the two files with
+everything held (570,465,373 bytes each) were the same. After it only this file, README.md and the list of files changed.
 
 The first question for headers [recorded data, and four short looks at mainnet]
 In e59c448 a round asked nobody before every connection attempt of its search had ended, so one silent
