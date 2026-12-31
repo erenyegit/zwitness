@@ -151,14 +151,16 @@ restarts each, the median went from 63 s to 43 s, and zwitness kept 39 MB more m
 measurably faster.
 
 After that, the memory zwitness keeps once it is ready went down by about a quarter, from 1,645
-to 1,225 MiB, in the same kind of restart with recorded data, five each. Blocks are now kept in
-their compact encoded form. The median restart did not get longer, but this change does not make
-it faster: serving a block takes more processor time, and going back after a reorg takes 0.1 to
-0.6 s more. This was not measured on mainnet either, and the table above is from before it.
+to 1,228 MiB, in the same kind of restart with recorded data, five each. Blocks are now kept in
+their compact encoded form. That costs about 0.7 s of a restart that takes about half a minute,
+less than the time differs from run to run. Serving a block takes more processor time, and going
+back after a reorg takes 0.1 to 0.6 s more. This was not measured on mainnet either, and the table above is from before it.
 
-One thread now opens the stored blocks at a restart, where each piece of 1,000 had its own. In the
-same kind of restart, five each, that took the memory once ready from 1,228 to 1,120 MiB. The
-time did not change measurably. This too is recorded data only.
+One thread now opens the stored blocks at a restart, where each piece of 1,000 had its own. In eight
+more pairs of such restarts that took the memory once ready from 1,226 to 1,120 MiB, because the
+allocator keeps less free memory. It does not make a restart faster: in 20 pairs no difference of the
+whole time could be shown, and the part without the trees took a few tenths of a second longer.
+This too is recorded data only.
 
 [EVIDENCE.txt](EVIDENCE.txt) has all runs, how they were made and the test results.
 
