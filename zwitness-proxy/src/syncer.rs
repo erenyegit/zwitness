@@ -25,6 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -205,14 +206,53 @@ fn caught_up(
 #[derive(Default)]
 struct DiskBlocks {
     blocks: VecDeque<Arc<PackedBlock>>,
-    /// Blocks being opened on another thread.
-    ahead: Option<Ahead>,
+    /// Opens the blocks that come next, from the first call that has some until the last one.
+    opener: Option<Opener>,
 }
 
-type Ahead = (
-    Vec<Arc<PackedBlock>>,
-    thread::JoinHandle<VecDeque<CompactBlock>>,
-);
+/// One thread that opens a piece of blocks at a time. A thread for each piece would allocate in
+/// whichever of the allocator's arenas is unused at that moment, and each of those keeps the room
+/// afterwards. The thread ends when this is dropped, or after the piece it is at then.
+struct Opener {
+    pieces: SyncSender<Vec<Arc<PackedBlock>>>,
+    opened: Receiver<VecDeque<CompactBlock>>,
+    /// The piece that was sent and whose answer was not taken yet.
+    ahead: Option<Vec<Arc<PackedBlock>>>,
+}
+
+impl Opener {
+    fn start(
+        open: impl Fn(&[Arc<PackedBlock>]) -> VecDeque<CompactBlock> + Send + 'static,
+    ) -> Self {
+        let (pieces, todo) = sync_channel::<Vec<Arc<PackedBlock>>>(1);
+        let (done, opened) = sync_channel(1);
+        thread::spawn(move || {
+            for piece in todo {
+                if done.send(open(&piece)).is_err() {
+                    return;
+                }
+            }
+        });
+        Opener {
+            pieces,
+            opened,
+            ahead: None,
+        }
+    }
+
+    /// Begins with the next piece. The answer to the one before must have been taken.
+    fn open(&mut self, piece: Vec<Arc<PackedBlock>>) {
+        assert!(self.ahead.is_none());
+        self.pieces.send(piece.clone()).expect("ends after this");
+        self.ahead = Some(piece);
+    }
+
+    /// The piece it was given, packed and open.
+    fn take(&mut self) -> Option<(Vec<Arc<PackedBlock>>, VecDeque<CompactBlock>)> {
+        let piece = self.ahead.take()?;
+        Some((piece, self.opened.recv().expect("opens what was packed")))
+    }
+}
 
 fn open(blocks: &[Arc<PackedBlock>]) -> VecDeque<CompactBlock> {
     blocks.iter().map(|b| b.open()).collect()
@@ -222,28 +262,20 @@ impl DiskBlocks {
     /// The first `n` blocks, packed and open. They stay here until [`Self::stored`]. Up to `then`
     /// blocks after them are opened meanwhile, for the next call.
     fn next(&mut self, n: usize, then: usize) -> (Vec<Arc<PackedBlock>>, VecDeque<CompactBlock>) {
-        self.next_with(n, then, open)
-    }
-
-    /// [`Self::next`], with what opens the blocks ahead.
-    fn next_with(
-        &mut self,
-        n: usize,
-        then: usize,
-        open_ahead: impl FnOnce(&[Arc<PackedBlock>]) -> VecDeque<CompactBlock> + Send + 'static,
-    ) -> (Vec<Arc<PackedBlock>>, VecDeque<CompactBlock>) {
         let packed: Vec<_> = self.blocks.iter().take(n).cloned().collect();
         let same = |a: &[Arc<PackedBlock>]| {
             a.len() == packed.len() && a.iter().zip(&packed).all(|(a, b)| Arc::ptr_eq(a, b))
         };
-        let opened = match self.ahead.take() {
-            Some((a, t)) if same(&a) => t.join().expect("opens what was packed"),
+        let opened = match self.opener.as_mut().and_then(Opener::take) {
+            Some((a, blocks)) if same(&a) => blocks,
             _ => open(&packed),
         };
         let after: Vec<_> = self.blocks.iter().skip(n).take(then).cloned().collect();
-        if !after.is_empty() {
-            let a = after.clone();
-            self.ahead = Some((after, thread::spawn(move || open_ahead(&a))));
+        if after.is_empty() {
+            self.opener = None;
+        } else {
+            let opener = self.opener.get_or_insert_with(|| Opener::start(open));
+            opener.open(after);
         }
         (packed, opened)
     }
@@ -1675,11 +1707,12 @@ mod tests {
     use std::time::Duration;
 
     use zwitness_core::chain::HeaderChain;
+    use zwitness_core::compact::CompactBlock;
     use zwitness_core::daa::CONTEXT_LEN;
     use zwitness_core::header::BlockHeader;
     use zwitness_p2p::codec;
 
-    use super::{Syncer, caught_up};
+    use super::{DiskBlocks, Opener, PackedBlock, Syncer, caught_up, open};
     use crate::state::Shared;
     use crate::{Config, PeerSource, Start, connect_upstream_with};
 
@@ -2098,8 +2131,6 @@ mod tests {
     /// a part of a piece was.
     #[test]
     fn blocks_from_disk_stay_queued_until_they_are_stored() {
-        use super::{DiskBlocks, PackedBlock};
-        use zwitness_core::compact::CompactBlock;
         let block = |h: u64| CompactBlock {
             height: h,
             hash: vec![h as u8; 32],
@@ -2108,7 +2139,7 @@ mod tests {
         let packed = (0..12).map(|h| Arc::new(PackedBlock::new(&block(h)).unwrap()));
         let mut disk = DiskBlocks {
             blocks: packed.collect(),
-            ahead: None,
+            opener: None,
         };
         // asked for, blocks that come, blocks opened ahead, stored of them
         for (n, then, comes, ahead, stored) in [
@@ -2121,75 +2152,171 @@ mod tests {
             let (packed, open) = disk.next(n, then);
             assert_eq!(open, comes.clone().map(block).collect::<Vec<_>>());
             assert!(packed.iter().map(|b| b.open()).eq(comes.map(block)));
-            let a = disk.ahead.as_ref().map_or(&[][..], |a| &a.0);
-            assert!(a.iter().map(|b| b.open()).eq(ahead.map(block)));
+            let a = disk.opener.iter().flat_map(|o| &o.ahead).flatten();
+            assert!(a.map(|b| b.open()).eq(ahead.map(block)));
             disk.stored(stored);
         }
         // everything was dropped meanwhile
         disk.stored(5);
         assert!(disk.blocks.is_empty());
-        // blocks opened ahead go with the rest
-        disk.blocks = [Arc::new(PackedBlock::new(&block(1)).unwrap())].into();
-        disk.next(0, 1);
-        assert!(disk.ahead.is_some());
-        disk.clear();
-        assert!(disk.blocks.is_empty() && disk.ahead.is_none());
     }
 
-    /// A dropped queue holds none of its blocks, also not those opened ahead: at once if they
-    /// are ready. If their thread is still at work, it holds them until it is through.
-    #[test]
-    fn a_dropped_queue_gives_up_its_blocks() {
-        use super::{DiskBlocks, PackedBlock, open};
-        use zwitness_core::compact::CompactBlock;
-        // only so that a mistake cannot make the test wait forever
-        const LIMIT: Duration = Duration::from_secs(20);
-        let until = |what: &str, f: &dyn Fn() -> bool| {
-            let end = std::time::Instant::now() + LIMIT;
-            while !f() {
-                assert!(std::time::Instant::now() < end, "never {what}");
-                thread::yield_now();
-            }
-        };
-        let all: Vec<Arc<PackedBlock>> = (0..9u64)
+    // only so that a mistake cannot make a test wait forever
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let end = std::time::Instant::now() + LIMIT;
+        while !f() {
+            assert!(std::time::Instant::now() < end, "never {what}");
+            thread::yield_now();
+        }
+    }
+
+    /// Nine blocks, whose hashes begin with `tag`.
+    fn nine_blocks(tag: u8) -> Vec<Arc<PackedBlock>> {
+        (0..9u64)
             .map(|h| CompactBlock {
                 height: h,
-                hash: vec![h as u8; 32],
+                hash: [vec![tag], vec![h as u8; 31]].concat(),
                 ..Default::default()
             })
             .map(|b| Arc::new(PackedBlock::new(&b).unwrap()))
-            .collect();
-        // how many hold each block, apart from `all`
-        let held = || -> Vec<usize> { all.iter().map(|b| Arc::strong_count(b) - 1).collect() };
+            .collect()
+    }
+
+    /// How many hold each block, apart from `all`.
+    fn held(all: &[Arc<PackedBlock>]) -> Vec<usize> {
+        all.iter().map(|b| Arc::strong_count(b) - 1).collect()
+    }
+
+    /// An opener that says when it begins with a piece, and opens it when it is let go. Once its
+    /// thread has ended, the receiver is disconnected.
+    fn gated_opener() -> (Opener, mpsc::Receiver<usize>, mpsc::Sender<()>) {
+        let (begins, began) = mpsc::channel();
+        let (go, may_go) = mpsc::channel();
+        let opener = Opener::start(move |blocks| {
+            begins.send(blocks.len()).unwrap();
+            may_go.recv_timeout(LIMIT).expect("was let go");
+            open(blocks)
+        });
+        (opener, began, go)
+    }
+
+    fn assert_ended(began: &mpsc::Receiver<usize>) {
+        let gone = began.recv_timeout(LIMIT);
+        assert_eq!(gone, Err(mpsc::RecvTimeoutError::Disconnected));
+    }
+
+    /// A dropped queue holds none of its blocks, also not those opened ahead: at once if their
+    /// answer waits. If the thread is still at work, it holds them until it is through. It ends
+    /// in both cases.
+    #[test]
+    fn a_dropped_queue_gives_up_its_blocks() {
         for ready in [true, false] {
+            let all = nine_blocks(1);
+            let (opener, began, go) = gated_opener();
             let mut disk = DiskBlocks {
                 blocks: all.iter().cloned().collect(),
-                ahead: None,
+                opener: Some(opener),
             };
-            let (begins, began) = mpsc::channel();
-            let (go, may_go) = mpsc::channel();
-            drop(disk.next_with(3, 3, move |blocks| {
-                begins.send(blocks.len()).unwrap();
-                may_go.recv_timeout(LIMIT).expect("was let go");
-                open(blocks)
-            }));
+            drop(disk.next(3, 3));
             // the thread has begun and waits: it, the queue and `ahead` hold the three
             assert_eq!(began.recv_timeout(LIMIT), Ok(3));
-            assert_eq!(held(), [1, 1, 1, 3, 3, 3, 1, 1, 1]);
+            assert_eq!(held(&all), [1, 1, 1, 3, 3, 3, 1, 1, 1]);
             if ready {
                 go.send(()).unwrap();
-                until("opened", &|| disk.ahead.as_ref().unwrap().1.is_finished());
+                // the thread lets go of a piece after it has sent the answer
+                until("opened", || held(&all) == [1, 1, 1, 2, 2, 2, 1, 1, 1]);
                 disk.clear();
             } else {
                 disk.clear();
-                assert_eq!(held(), [0, 0, 0, 1, 1, 1, 0, 0, 0], "thread at work");
+                let left = [0, 0, 0, 1, 1, 1, 0, 0, 0];
+                assert_eq!(held(&all), left, "thread at work");
                 go.send(()).unwrap();
-                let gone = began.recv_timeout(LIMIT);
-                assert_eq!(gone, Err(mpsc::RecvTimeoutError::Disconnected));
-                until("given up", &|| held() == [0; 9]);
+                until("given up", || held(&all) == [0; 9]);
             }
-            assert!(disk.blocks.is_empty());
-            assert_eq!(held(), [0; 9], "ready: {ready}");
+            assert!(disk.blocks.is_empty() && disk.opener.is_none());
+            assert_eq!(held(&all), [0; 9], "ready: {ready}");
+            assert_ended(&began);
         }
+    }
+
+    /// The same thread opens piece after piece. It ends with the last one, or without any.
+    #[test]
+    fn one_thread_opens_all_pieces_and_ends() {
+        let all = nine_blocks(1);
+        let (opener, began, go) = gated_opener();
+        let mut disk = DiskBlocks {
+            blocks: all.iter().cloned().collect(),
+            opener: Some(opener),
+        };
+        for (then, comes) in [(3, 0..3), (3, 3..6), (0, 6..9)] {
+            let (_, blocks) = disk.next(3, then);
+            assert!(blocks.iter().map(|b| b.height).eq(comes));
+            disk.stored(3);
+            if then > 0 {
+                assert_eq!(began.recv_timeout(LIMIT), Ok(then));
+                go.send(()).unwrap();
+            }
+        }
+        assert!(disk.opener.is_none());
+        assert_ended(&began);
+        assert_eq!(held(&all), [0; 9]);
+
+        let (opener, began, _go) = gated_opener();
+        drop(opener);
+        assert_ended(&began);
+    }
+
+    /// What was opened for a dropped queue never comes out of the next one, whether the answer
+    /// was there already or came later.
+    #[test]
+    fn an_old_answer_does_not_reach_a_new_queue() {
+        for ready in [true, false] {
+            let (old, new) = (nine_blocks(1), nine_blocks(2));
+            let (opener, began, go) = gated_opener();
+            let mut disk = DiskBlocks {
+                blocks: old.iter().cloned().collect(),
+                opener: Some(opener),
+            };
+            drop(disk.next(3, 3));
+            assert_eq!(began.recv_timeout(LIMIT), Ok(3));
+            if ready {
+                go.send(()).unwrap();
+                until("opened", || held(&old) == [1, 1, 1, 2, 2, 2, 1, 1, 1]);
+            }
+            disk.clear();
+            disk.blocks = new.iter().cloned().collect();
+            for (then, comes) in [(3, 0..3), (3, 3..6), (0, 6..9)] {
+                let (packed, blocks) = disk.next(3, then);
+                assert_eq!(blocks, open(&new[comes.clone()]), "ready: {ready}");
+                assert!(
+                    packed
+                        .iter()
+                        .zip(&new[comes])
+                        .all(|(a, b)| Arc::ptr_eq(a, b))
+                );
+                disk.stored(3);
+                let _ = go.send(()); // the old thread is through only now, if it was at work
+            }
+            assert_ended(&began);
+        }
+    }
+
+    /// If the thread is lost, the next piece fails. It is not waited for.
+    #[test]
+    fn a_lost_opener_is_noticed() {
+        let mut disk = DiskBlocks {
+            blocks: nine_blocks(1).into(),
+            opener: Some(Opener::start(|_| panic!("made for this test"))),
+        };
+        drop(disk.next(3, 3));
+        disk.stored(3);
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let next = std::panic::AssertUnwindSafe(|| drop(disk.next(3, 3)));
+            tx.send(std::panic::catch_unwind(next).is_err())
+        });
+        assert_eq!(rx.recv_timeout(LIMIT), Ok(true));
     }
 }

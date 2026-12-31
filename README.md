@@ -156,6 +156,13 @@ their compact encoded form. That costs about 0.7 s of a restart that takes about
 less than the time differs from run to run. Serving a block takes more processor time, and going
 back after a reorg takes 0.1 to 0.6 s more. This was not measured on mainnet either, and the table above is from before it.
 
+One thread now opens the stored blocks at a restart, where each piece of 1,000 had its own. In eight
+more pairs of such restarts that took the memory once ready from 1,226 to 1,120 MiB, about 8.6 % less,
+because the allocator keeps less free memory. It does not make a restart faster: in 20 pairs it took
+longer in 13, by 1.35 s in the median of the differences, on a machine whose speed changed a lot between
+runs. This is recorded data on one machine with glibc 2.39. Another allocator, mainnet and the first
+start were not measured, so the same gain cannot be expected there.
+
 [EVIDENCE.txt](EVIDENCE.txt) has all runs, how they were made and the test results.
 
 ## Layout
