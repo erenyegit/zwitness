@@ -5642,11 +5642,25 @@ async fn start_before_nu8_valve(
     data_dir: Option<std::path::PathBuf>,
     valve: Arc<Valve>,
 ) -> (CompactTxStreamerClient<Channel>, Arc<Shared>) {
+    let piece = Config::mainnet("", Start::Nu8).disk_piece;
+    start_before_nu8_pieces(mode, held, data_dir, valve, 2, piece).await
+}
+
+/// [`start_before_nu8_valve`] with this many peers, and blocks from the data dir stored in pieces
+/// of `disk_piece`.
+async fn start_before_nu8_pieces(
+    mode: Mode,
+    held: &'static HeldBack,
+    data_dir: Option<std::path::PathBuf>,
+    valve: Arc<Valve>,
+    peers: usize,
+    disk_piece: usize,
+) -> (CompactTxStreamerClient<Channel>, Arc<Shared>) {
     let nodes = std::fs::read(format!("{FIX}/history_{}.bin", NU7_END - 1)).unwrap();
     zwitness_core::history::inside_epoch::allow(NU7_END, &nodes);
     let hs = headers_from(NU7_END);
     let last = zwitness_core::daa::CONTEXT_LEN - 1;
-    let kinds = [PeerKind::FromNu7(held); 2];
+    let kinds = vec![PeerKind::FromNu7(held); peers];
     let clock = Box::new(SystemClock::default());
     let (w, _, shared) = start_peers_valve(mode, &kinds, 64, data_dir, clock, valve, |c| {
         c.checkpoint = Checkpoint {
@@ -5654,9 +5668,174 @@ async fn start_before_nu8_valve(
             hash: hs[last].hash(),
             context_parent: hs[0].prev_hash(),
         };
+        c.disk_piece = disk_piece;
     })
     .await;
     (w, shared)
+}
+
+/// Two proxies hold the same blocks in the same order, and the same of everything made from them.
+fn assert_same_blocks(a: &Shared, b: &Shared) {
+    let (a, b) = (a.v.read().unwrap(), b.v.read().unwrap());
+    assert_eq!((a.start, a.blocks.len()), (b.start, b.blocks.len()));
+    for (i, (x, y)) in a.blocks.iter().zip(&b.blocks).enumerate() {
+        let h = a.start + i as u32;
+        assert_eq!(x.block.open().height, h as u64);
+        assert!(x.block == y.block, "block {h}");
+        assert_eq!(x.txids, y.txids, "{h}");
+        assert_eq!((x.roots, x.sizes), (y.roots, y.sizes), "{h}");
+        assert_eq!(x.subtrees, y.subtrees, "{h}");
+    }
+    assert!(a.txid_index == b.txid_index);
+    // with every height only once
+    assert!(a.spent == b.spent);
+    assert!(a.start_tree == b.start_tree);
+    assert_eq!((a.checked_tip, a.caught_up), (b.checked_tip, b.caught_up));
+    let stopped = |v: &Verified| (v.commitment_rejections, v.start_rejections);
+    assert_eq!((stopped(&a), stopped(&b)), ((0, 0), (0, 0)));
+}
+
+/// The blocks from disk stop in the middle of a piece, with the next one already open: no peer
+/// has the block that checks the end of the epoch. Once one has it, the same proxy goes on from
+/// there and ends with what a proxy holds that was not stopped, without a block from upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocks_from_disk_go_on_where_they_stopped() {
+    let d = data_dir("disk-stop");
+    let (mut w, _) =
+        start_before_nu8(Mode::Honest, Box::leak(Box::default()), Some(d.clone())).await;
+    wait_tip(&mut w, UP_TIP).await;
+    let full: Vec<u32> = (H0..=FULL_TO).collect();
+    range(&mut w, H0, FULL_TO, vec![]).await.unwrap();
+    let file = format!("blocks-{NU7_END}.bin");
+    let stored = (UP_TIP - NU7_END + 1) as usize;
+    let good = wait_block_file(&d.join(&file), stored).await;
+    wait_witness_file(&d.join(format!("witness-{NU7_END}.bin")), full.len()).await;
+
+    // an upstream that names its tip and has no block; it counts the ranges it is asked for
+    let no_blocks = || {
+        Arc::new(Valve {
+            upto: 0.into(),
+            ..Default::default()
+        })
+    };
+    let (d1, d2) = (copied(&d, "disk-whole"), copied(&d, "disk-stopped"));
+    let held = Box::leak(Box::default());
+    let (mut w1, whole) = start_before_nu8_valve(Mode::Limited, held, Some(d1), no_blocks()).await;
+    wait_tip(&mut w1, UP_TIP).await;
+    assert_eq!(full_checked(&whole), full);
+
+    // the first piece reaches 5 blocks into the next epoch
+    let piece = (H0 - NU7_END) as usize + 5;
+    let held: &'static HeldBack = Box::leak(Box::default());
+    held.height.store(H0, SeqCst);
+    let valve = no_blocks();
+    // with four peers a check that none of them can settle ends without a wait for another one
+    let d2c = Some(d2.clone());
+    let (mut w2, shared) =
+        start_before_nu8_pieces(Mode::Limited, held, d2c, valve.clone(), 4, piece).await;
+    wait_state(&shared, "stopped at the end of the epoch", |v| {
+        v.store_tip() == Some(H0 - 1) && v.last_error.is_some()
+    })
+    .await;
+    let n = held.asked.load(SeqCst);
+    wait_state(&shared, "tried again", |_| held.asked.load(SeqCst) >= n + 3).await;
+    {
+        let v = shared.v.read().unwrap();
+        assert_eq!((v.store_tip(), v.checked_tip), (Some(H0 - 1), None));
+        assert!(!v.caught_up);
+        let e = v.last_error.clone().unwrap();
+        assert!(
+            e.starts_with(&format!("commitment check of block {H0} not settled")),
+            "{e}"
+        );
+        assert!(v.txid_index.values().all(|h| *h < H0));
+    }
+    let e = health::report(&shared).last_error.map(|(kind, _)| kind);
+    assert_eq!(e, Some(ErrorKind::NoPeer));
+    for h in [NU7_END, H0 - 1, H0] {
+        let e = soon(w2.get_block(block_id(h))).await.unwrap_err();
+        assert_eq!(e.code(), Code::Unavailable, "{h}: {e}");
+    }
+    let e = soon(w2.get_latest_block(ChainSpec {})).await.unwrap_err();
+    assert_eq!(e.code(), Code::Unavailable, "{e}");
+    // the blocks that wait are still in the file
+    assert!(std::fs::read(d2.join(&file)).unwrap() == good);
+
+    held.height.store(0, SeqCst);
+    wait_tip(&mut w2, UP_TIP).await;
+    assert_same_blocks(&shared, &whole);
+    assert_eq!(full_checked(&shared), full);
+    assert_eq!(shared.v.read().unwrap().history_restores, (0, 0));
+    assert_eq!(valve.cut.load(SeqCst), 0, "asked upstream for blocks");
+    assert!(std::fs::read(d2.join(&file)).unwrap() == good);
+    assert_eq!(
+        range(&mut w2, H0, FULL_TO, vec![]).await.unwrap(),
+        range(&mut w1, H0, FULL_TO, vec![]).await.unwrap()
+    );
+
+    // The trees and the history are right too: they are restored below blocks that were replaced,
+    // and the check of the newest block holds for what is stored on them.
+    valve.upto.store(u32::MAX, SeqCst);
+    for b in shared.v.write().unwrap().blocks.iter_mut().rev().take(100) {
+        change(b, |b| b.hash[0] ^= 1);
+    }
+    wait_state(&shared, "stored them again", |v| {
+        v.history_restores.0 == 1 && v.checked_tip == Some(UP_TIP)
+    })
+    .await;
+    assert_same_blocks(&shared, &whole);
+    assert_eq!(shared.v.read().unwrap().history_restores, (1, 0));
+    wait_file_equal(&d2.join(&file), &good).await;
+}
+
+/// A proxy that ended before its last witnesses were written does not count those blocks as
+/// compared with their full blocks: they are fetched again when they are asked for, are not
+/// served while no peer has them, and their witnesses are written then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn witnesses_that_were_not_written_are_made_again() {
+    let d = data_dir("witness-lost");
+    let (mut w, _) =
+        start_before_nu8(Mode::Honest, Box::leak(Box::default()), Some(d.clone())).await;
+    wait_tip(&mut w, UP_TIP).await;
+    let want = range(&mut w, H0, FULL_TO, vec![]).await.unwrap();
+    let stored = (UP_TIP - NU7_END + 1) as usize;
+    wait_block_file(&d.join(format!("blocks-{NU7_END}.bin")), stored).await;
+    let file = format!("witness-{NU7_END}.bin");
+    let good = wait_witness_file(&d.join(&file), want.len()).await;
+    let all: Vec<u32> = (H0..=FULL_TO).collect();
+
+    // the last five were not written
+    let kept = want.len() - 5;
+    let d2 = copied(&d, "witness-lost-2");
+    std::fs::write(d2.join(&file), &good[..block_records(&good)[kept].0 - 4]).unwrap();
+    let mut left = witness_heights(&good)[..kept].to_vec();
+    left.sort_unstable();
+    // (block H0 is needed for the end of the epoch before it)
+    let t = *all.iter().find(|h| **h != H0 && !left.contains(h)).unwrap();
+    let held: &'static HeldBack = Box::leak(Box::default());
+    held.height.store(t, SeqCst);
+    let (mut w, shared) = start_before_nu8(Mode::Down, held, Some(d2.clone())).await;
+    wait_tip(&mut w, UP_TIP).await;
+    assert_eq!(full_checked(&shared), left);
+    let e = w.get_block(block_id(t)).await.unwrap_err();
+    assert_eq!(e.code(), Code::Unavailable, "{e}");
+    assert!(held.asked.load(SeqCst) > 0);
+    assert_eq!(full_checked(&shared), left);
+
+    held.height.store(0, SeqCst);
+    assert_eq!(range(&mut w, H0, FULL_TO, vec![]).await.unwrap(), want);
+    assert_eq!(full_checked(&shared), all);
+    let b = wait_witness_file(&d2.join(&file), all.len()).await;
+    let mut now = witness_heights(&b);
+    now.sort_unstable();
+    assert_eq!(now, all);
+
+    // so the next start has all of them
+    let d3 = copied(&d2, "witness-lost-3");
+    let held = Box::leak(Box::default());
+    let (mut w, shared) = start_before_nu8(Mode::Down, held, Some(d3)).await;
+    wait_tip(&mut w, UP_TIP).await;
+    assert_eq!(full_checked(&shared), all);
 }
 
 /// The last block of an epoch is checked on its own, by the block that activates the next one.

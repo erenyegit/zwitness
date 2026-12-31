@@ -237,6 +237,11 @@ impl DiskBlocks {
         (packed, opened)
     }
 
+    /// Drops all of them, and the blocks opened ahead: no later call would come for those.
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     /// The first `n` are stored (fewer are left if everything was dropped, to start over).
     fn stored(&mut self, n: usize) {
         self.blocks.drain(..n.min(self.blocks.len()));
@@ -486,7 +491,7 @@ impl Syncer {
     /// Drops blocks from height `h` on from the block file and from the queue of blocks read
     /// from it (they failed a check or were replaced).
     fn forget_disk_blocks_from(&mut self, h: u32) {
-        self.disk.blocks.clear();
+        self.disk.clear();
         self.disk_witness.clear();
         if let Some(bf) = self.block_file.as_mut()
             && let Err(e) = bf.cut(h.saturating_sub(self.start) as usize)
@@ -842,7 +847,7 @@ impl Syncer {
             Err(e) => {
                 if src == "data dir" {
                     // its blocks were built on it: drop the whole file
-                    self.disk.blocks.clear();
+                    self.disk.clear();
                     if let Some(bf) = self.block_file.as_mut()
                         && let Err(e) = bf.clear()
                     {
@@ -935,7 +940,7 @@ impl Syncer {
                     // them, fail the next check, and upstream would be blamed. Start over.
                     self.shared.v.write().unwrap().truncate(start - 1);
                     self.shared.v.write().unwrap().start_tree = None;
-                    self.disk.blocks.clear();
+                    self.disk.clear();
                     self.disk_witness.clear();
                     if let Some(bf) = self.block_file.as_mut()
                         && let Err(e) = bf.clear()
@@ -1374,7 +1379,7 @@ impl Syncer {
         Ok(())
     }
 
-    /// Checks and stores the blocks read from the block file, in pieces of 1000, with the
+    /// Checks and stores the blocks read from the block file, in pieces of `disk_piece`, with the
     /// same code as blocks from upstream. A block that fails a check is cut from the file with
     /// everything after it; those heights then come from upstream.
     fn store_from_disk(&mut self) -> Result<(), SyncError> {
@@ -1394,7 +1399,7 @@ impl Syncer {
             if first.open().height != next as u64 {
                 // the queue no longer continues the stored blocks (a reorg or a failed check
                 // dropped some); the rest comes from upstream
-                self.disk.blocks.clear();
+                self.disk.clear();
                 self.disk_witness.clear();
                 break;
             }
@@ -1405,13 +1410,14 @@ impl Syncer {
                 .unwrap()
                 .tip_height()
                 .saturating_sub(next);
-            let take = self.disk.blocks.len().min(1_000).min(room as usize);
+            let piece = self.shared.cfg.disk_piece.max(1);
+            let take = self.disk.blocks.len().min(piece).min(room as usize);
             if take == 0 {
-                self.disk.blocks.clear();
+                self.disk.clear();
                 self.disk_witness.clear();
                 break;
             }
-            let (packed, mut piece) = self.disk.next(take, (room as usize - take).min(1_000));
+            let (packed, mut piece) = self.disk.next(take, (room as usize - take).min(piece));
             let end = next + take as u32 - 1;
             let mut h = next;
             let r = self.store_queue(&mut h, end, &mut piece, &packed, Source::Disk, &mut t);
@@ -1615,7 +1621,7 @@ impl Syncer {
                     v.start_rejections += 1;
                 }
                 self.marks.clear();
-                self.disk.blocks.clear();
+                self.disk.clear();
                 self.disk_witness.clear();
                 if let Some(bf) = self.block_file.as_mut()
                     && let Err(e) = bf.clear()
@@ -2111,5 +2117,11 @@ mod tests {
         // everything was dropped meanwhile
         disk.stored(5);
         assert!(disk.blocks.is_empty());
+        // blocks opened ahead go with the rest
+        disk.blocks = [Arc::new(PackedBlock::new(&block(1)).unwrap())].into();
+        disk.next(0, 1);
+        assert!(disk.ahead.is_some());
+        disk.clear();
+        assert!(disk.blocks.is_empty() && disk.ahead.is_none());
     }
 }

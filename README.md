@@ -150,9 +150,11 @@ restarts each, the median went from 63 s to 43 s, and zwitness kept 39 MB more m
 (29 MB more at the peak). This was not measured on mainnet, and the first start did not get
 measurably faster.
 
-After that, the memory zwitness keeps once it is ready went down from 1,645 to 1,225 MB in the
-same kind of restart, five each, without a longer median time. Blocks are now kept in their
-compact encoded form. This was not measured on mainnet either.
+After that, the memory zwitness keeps once it is ready went down by about a quarter, from 1,645
+to 1,225 MiB, in the same kind of restart with recorded data, five each. Blocks are now kept in
+their compact encoded form. The median restart did not get longer, but this change does not make
+it faster: serving a block takes more processor time, and going back after a reorg takes 0.1 to
+0.6 s more. This was not measured on mainnet either, and the table above is from before it.
 
 [EVIDENCE.txt](EVIDENCE.txt) has all runs, how they were made and the test results.
 
