@@ -2124,4 +2124,41 @@ mod tests {
         disk.clear();
         assert!(disk.blocks.is_empty() && disk.ahead.is_none());
     }
+
+    /// A dropped queue holds none of its blocks, also not those opened ahead: at once if they
+    /// are ready, otherwise when their thread is through with them.
+    #[test]
+    fn a_dropped_queue_gives_up_its_blocks() {
+        use super::{DiskBlocks, PackedBlock};
+        use zwitness_core::compact::CompactBlock;
+        let all: Vec<Arc<PackedBlock>> = (0..9u64)
+            .map(|h| CompactBlock {
+                height: h,
+                hash: vec![h as u8; 32],
+                ..Default::default()
+            })
+            .map(|b| Arc::new(PackedBlock::new(&b).unwrap()))
+            .collect();
+        for ready in [true, false] {
+            let end = std::time::Instant::now() + Duration::from_secs(20);
+            let wait = |what: &str| {
+                assert!(std::time::Instant::now() < end, "{what}");
+                thread::sleep(Duration::from_millis(1));
+            };
+            let mut disk = DiskBlocks {
+                blocks: all.iter().cloned().collect(),
+                ahead: None,
+            };
+            drop(disk.next(3, 3));
+            while ready && !disk.ahead.as_ref().unwrap().1.is_finished() {
+                wait("never opened");
+            }
+            disk.clear();
+            assert!(disk.blocks.is_empty());
+            while all.iter().any(|b| Arc::strong_count(b) > 1) {
+                assert!(!ready, "blocks held after the queue was dropped");
+                wait("blocks still held");
+            }
+        }
+    }
 }
