@@ -283,8 +283,9 @@ and only runs of the same series are to be compared. None of this was measured o
 two were missed, both in going from one piece of 1,000 blocks to the next, because the recorded blocks are
 fewer; a test was added. An outside check built 0bd139f from a clean clone with 1.91.0 (202 tests passed, the
 one that only measures was left out) and computed the medians above again from the records of the runs.
-The measurements were not repeated after 0bd139f. Two things changed in the program since: the size of a piece
-is a setting (still 1,000), and see the next part.
+On main since 1ad9c7a (2026-12-31), whose tree is that of 48602d3. All figures above are those of the program
+built from 0bd139f and were not measured again with 1ad9c7a. Two things changed in the program between them: the
+size of a piece is a setting (still 1,000), and a dropped queue also drops the piece opened ahead (next part).
 
 Blocks from disk that stop half way [tests, 2026-12-31]
 What holds when a round ends in the middle of the blocks from disk. The blocks of a piece that were checked are
