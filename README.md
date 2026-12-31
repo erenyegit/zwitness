@@ -192,6 +192,7 @@ An arrow means "depends on". `tools/` holds scripts that compare two test wallet
 | [EVIDENCE.txt](EVIDENCE.txt) | test results and measurements |
 | [ROADMAP.txt](ROADMAP.txt) | what is planned, and what is not |
 | [PILOT.txt](PILOT.txt) | first trial with a wallet app, and the steps still open |
+| [PILOT-DAY.txt](PILOT-DAY.txt) | plan of a 24-hour run without funds; no results yet |
 | [PRIOR-WORK.txt](PRIOR-WORK.txt) | related projects and how this one differs |
 | [THIRD-PARTY.txt](THIRD-PARTY.txt) | third-party material and test data |
 | [MANIFEST.sha256](MANIFEST.sha256) | SHA-256 of every other file |
