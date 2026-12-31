@@ -243,6 +243,55 @@ enum PeerKind {
     /// knows more headers than one message holds; closes the connection when it is asked for
     /// the second one, while `HeldBack` names a height
     BreaksOff(&'static HeldBack),
+    /// once `Gated` is armed, each block waits until the test lets it go
+    Gated(&'static Gated),
+}
+
+/// What peers were asked for, and which of those blocks they may send.
+#[derive(Debug, Default)]
+struct Gated {
+    armed: AtomicBool,
+    /// heights asked for since then
+    asked: std::sync::Mutex<Vec<u32>>,
+    /// heights let go
+    open: std::sync::Mutex<Vec<u32>>,
+    /// all are let go
+    all: AtomicBool,
+}
+
+impl Gated {
+    /// Waits, not for ever, until the test lets this block go.
+    fn wait(&self, h: u32) -> bool {
+        let end = Instant::now() + std::time::Duration::from_secs(30);
+        while !self.all.load(SeqCst) && !self.open.lock().unwrap().contains(&h) {
+            if Instant::now() > end {
+                return false;
+            }
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
+
+    fn asked(&self) -> Vec<u32> {
+        let mut a = self.asked.lock().unwrap().clone();
+        a.sort();
+        a
+    }
+}
+
+impl PartialEq for Gated {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+/// Lets all blocks go when the test ends, also when it fails: the runtime waits for the checks.
+struct OpenAtTheEnd(&'static Gated);
+
+impl Drop for OpenAtTheEnd {
+    fn drop(&mut self) {
+        self.0.all.store(true, SeqCst);
+    }
 }
 
 /// Height of a block that peers say they do not have, for as long as the test wants (0: none).
@@ -504,6 +553,15 @@ fn serve_peer(mut s: std::net::TcpStream, kind: PeerKind, getdata: Arc<AtomicUsi
                         held.asked.fetch_add(1, SeqCst);
                         missing.push(hash);
                         continue;
+                    }
+                    if let PeerKind::Gated(g) = kind
+                        && g.armed.load(SeqCst)
+                        && let Some(h) = h
+                    {
+                        g.asked.lock().unwrap().push(h);
+                        if !g.wait(h) {
+                            return;
+                        }
                     }
                     if let PeerKind::SilentFor(t) = kind {
                         if h == Some(t) {
@@ -3535,37 +3593,133 @@ async fn a_wallet_that_leaves_ends_the_upstream_address_stream() {
     }
 }
 
-/// A wallet that leaves a block stream before its first block stops the full-block checks.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_wallet_that_leaves_stops_the_checks_of_its_range() {
-    // one peer hangs on the first block, the other could deliver the rest meanwhile
-    let kind = PeerKind::SilentFor(H0 + 1);
-    let (mut w, counts, _) = start_peers_with(Mode::Honest, &[kind; 2], 1, None, |c| {
-        c.peer_timeout = std::time::Duration::from_secs(10);
+/// A proxy that has caught up, with two gated peers and pieces of one block. Its syncer is held
+/// between two steps, so only a wallet's request asks for blocks. Then exactly four hold `Shared`:
+/// the test, the service, the syncer and its thread that keeps idle peers.
+async fn start_gated(gate: &'static Gated) -> (CompactTxStreamerClient<Channel>, Arc<Shared>) {
+    let valve: Arc<Valve> = Arc::default();
+    let clock = Box::new(SystemClock::default());
+    let kinds = [PeerKind::Gated(gate); 2];
+    let (mut w, _, shared) =
+        start_peers_valve(Mode::Honest, &kinds, 1, None, clock, valve.clone(), |c| {
+            // longer than a peer waits for the test
+            c.peer_timeout = std::time::Duration::from_secs(60);
+        })
+        .await;
+    wait_tip(&mut w, UP_TIP).await;
+    valve.pause.store(true, SeqCst);
+    wait_state(&shared, "held a round", |_| valve.paused.load(SeqCst) == 1).await;
+    gate.armed.store(true, SeqCst);
+    wait_gated(gate, &[], "four hold it", || {
+        Arc::strong_count(&shared) == 4
     })
     .await;
-    wait_tip(&mut w, UP_TIP).await;
-    let r = BlockRange {
-        start: Some(BlockId {
-            height: (H0 + 1) as u64,
-            hash: vec![],
-        }),
-        end: Some(BlockId {
-            height: FULL_TO as u64,
-            hash: vec![],
-        }),
+    (w, shared)
+}
+
+/// Waits until `f`; meanwhile no block is asked for but `asked`.
+async fn wait_gated(gate: &Gated, asked: &[u32], what: &str, f: impl Fn() -> bool) {
+    let end = Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        // in this order: what was asked for before `f` came true is seen
+        let done = f();
+        let new = gate.asked();
+        assert!(
+            new.iter().all(|h| asked.contains(h)),
+            "asked for {new:?}, not only {asked:?}, until: {what}"
+        );
+        if done {
+            return;
+        }
+        assert!(Instant::now() < end, "never: {what}");
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
+fn gated_range() -> BlockRange {
+    BlockRange {
+        start: Some(block_id(H0 + 1)),
+        end: Some(block_id(FULL_TO)),
         pool_types: vec![],
-    };
-    let total = || counts.iter().map(|c| c.load(SeqCst)).sum::<usize>();
-    let before = total();
-    let st = w.get_block_range(r).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+}
+
+/// A wallet that leaves a block stream before its first block stops the full-block checks. Two
+/// blocks were asked for by then, one of each peer. They still come, and no other is asked for,
+/// neither while one is still missing nor after that, when nobody works for the wallet any more.
+///
+/// The task that sends the stream holds `Shared`, and so does the check. The first ends once it
+/// has seen that the wallet left and has told the check: that is how the test knows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wallet_that_leaves_stops_the_checks_of_its_range() {
+    let gate: &'static Gated = Box::leak(Box::default());
+    let _open = OpenAtTheEnd(gate);
+    let (mut w, shared) = start_gated(gate).await;
+    let holders = || Arc::strong_count(&shared);
+    let load = || shared.checks.load();
+
+    let st = soon(w.get_block_range(gated_range())).await.unwrap();
+    let first = [H0 + 1, H0 + 2];
+    wait_gated(gate, &first, "both peers were asked", || {
+        gate.asked().len() == 2
+    })
+    .await;
+    assert_eq!(gate.asked(), first);
+    assert_eq!((load().checks, load().active, holders()), (1, 2, 6));
+
     drop(st);
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let left = total();
-    assert!((2..15).contains(&(left - before)), "{}", left - before);
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    assert_eq!(total(), left, "full blocks fetched for a wallet that left");
+    wait_gated(gate, &first, "the server saw that the wallet left", || {
+        holders() == 5
+    })
+    .await;
+    // what was begun before goes on
+    assert_eq!((load().checks, load().active), (1, 2));
+
+    gate.open.lock().unwrap().push(H0 + 2);
+    wait_gated(gate, &first, "one of the two is done", || {
+        load().active == 1
+    })
+    .await;
+    gate.open.lock().unwrap().push(H0 + 1);
+    wait_gated(gate, &first, "nobody works for the wallet", || {
+        holders() == 4
+    })
+    .await;
+    assert_eq!((load().checks, load().active, load().waiting), (0, 0, 0));
+    assert_eq!(gate.asked(), first, "asked for after the wallet left");
+    assert_eq!(shared.peers.connected(), 2);
+    gate.open.lock().unwrap().push(H0 + 3);
+    let b = soon(w.get_block(block_id(H0 + 3))).await.unwrap();
+    assert_eq!(b.into_inner().height, (H0 + 3) as u64);
+}
+
+/// The same when the wallet leaves before any block was asked for, because no peer was free:
+/// none is asked for when the peers are back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wallet_that_leaves_first_has_nothing_asked_for() {
+    let gate: &'static Gated = Box::leak(Box::default());
+    let _open = OpenAtTheEnd(gate);
+    let (mut w, shared) = start_gated(gate).await;
+    let limit = std::time::Duration::from_secs(10);
+    let busy: Vec<_> = (0..2).map(|_| shared.peers.take(limit).unwrap()).collect();
+    let st = soon(w.get_block_range(gated_range())).await.unwrap();
+    let holders = || Arc::strong_count(&shared);
+    wait_gated(gate, &[], "both pieces want a peer", || {
+        shared.checks.load().active == 2
+    })
+    .await;
+    assert_eq!(holders(), 6);
+    drop(st);
+    wait_gated(gate, &[], "the server saw that the wallet left", || {
+        holders() == 5
+    })
+    .await;
+    for p in busy {
+        shared.peers.put(p);
+    }
+    wait_gated(gate, &[], "nobody works for the wallet", || holders() == 4).await;
+    assert_eq!(shared.checks.load().checks, 0);
+    assert_eq!(shared.peers.connected(), 2);
 }
 
 /// Upstream on another branch at the tip is a passing state, not corrupt data.

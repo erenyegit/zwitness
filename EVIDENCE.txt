@@ -11,7 +11,7 @@ tables, packed blocks, one opening thread, no wait for nobody), 2026-12-31
 Source, as git object ids (compare with: git ls-tree HEAD)
   zwitness-core    3e95afa0fe51b8ad132451ee3f95e17437fe7642
   zwitness-p2p     e9d404a566e1aa85497738ba80249f3bb11da9a6
-  zwitness-proxy   0de9d24169f061bcc2d85dec9e64579c402f7cd3
+  zwitness-proxy   33fbabaa167050bbb878838d75ecbca9711417a2
   tools            48b4174207b03ac52da54571379d2a23de6143a0
   Cargo.lock       8b2bf39fa89cbb716a52312fbcffc8af7d03d6ff
   .github          35d6b92d61fcb8c9d3fa0dc164d6973aeeaad6fd
