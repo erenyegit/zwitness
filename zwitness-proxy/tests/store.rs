@@ -6,6 +6,7 @@
 use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use prost::Message as _;
 use zwitness_core::chain::HeaderChain;
@@ -15,7 +16,7 @@ use zwitness_core::header::BlockHeader;
 use zwitness_core::history::TreeRoots;
 use zwitness_p2p::sync::Checkpoint;
 use zwitness_proxy::rpc::TreeState;
-use zwitness_proxy::state::{StoredBlock, Verified};
+use zwitness_proxy::state::{PackedBlock, StoredBlock, Verified};
 use zwitness_proxy::store::{BlockFile, HeaderFile, WitnessFile};
 
 const FIX: &str = concat!(
@@ -214,7 +215,7 @@ fn verified(bs: &[CompactBlock], checked: usize) -> Verified {
         blocks: bs
             .iter()
             .map(|b| StoredBlock {
-                block: std::sync::Arc::new(b.clone()),
+                block: Arc::new(PackedBlock::new(b).unwrap()),
                 txids: vec![],
                 roots: TreeRoots {
                     sapling: zero,
@@ -231,8 +232,18 @@ fn verified(bs: &[CompactBlock], checked: usize) -> Verified {
     }
 }
 
+fn open(bs: &[Arc<PackedBlock>]) -> Vec<CompactBlock> {
+    bs.iter().map(|b| b.open()).collect()
+}
+
+fn pack(bs: &[CompactBlock]) -> Vec<Arc<PackedBlock>> {
+    bs.iter()
+        .map(|b| Arc::new(PackedBlock::new(b).unwrap()))
+        .collect()
+}
+
 fn load_blocks(d: &std::path::Path) -> Vec<CompactBlock> {
-    BlockFile::new(d, H0).load().unwrap().unwrap().blocks
+    open(&BlockFile::new(d, H0).load().unwrap().unwrap().blocks)
 }
 
 /// Start of each record (length field) of a block file: tree state first, then the blocks.
@@ -256,7 +267,7 @@ fn saved_blocks_load_back() {
     assert_eq!(f.save(&verified(&bs, bs.len())).unwrap(), bs.len() - 30);
     let mut g = BlockFile::new(&d, H0);
     let l = g.load().unwrap().unwrap();
-    assert_eq!(l.blocks, bs);
+    assert_eq!(open(&l.blocks), bs);
     assert_eq!(l.start_tree, treestate());
     assert_eq!(l.cut, 0);
     assert_eq!(g.len(), bs.len());
@@ -288,7 +299,7 @@ fn partial_or_unreadable_block_records_are_cut_off() {
     // a crash in the middle of writing the last record
     fs::write(&p, &full[..full.len() - 7]).unwrap();
     let l = BlockFile::new(&d, H0).load().unwrap().unwrap();
-    assert_eq!(l.blocks, bs[..bs.len() - 1]);
+    assert_eq!(open(&l.blocks), bs[..bs.len() - 1]);
     assert_eq!(l.cut, (full.len() - 7 - starts[bs.len()]) as u64);
     assert_eq!(fs::read(&p).unwrap(), full[..starts[bs.len()]]);
 
@@ -348,7 +359,7 @@ fn block_file_follows_reorgs_cuts_and_new_tree_states() {
     v.start_tree.as_mut().unwrap().time = 1;
     assert_eq!(f.save(&v).unwrap(), 5);
     let l = BlockFile::new(&d, H0).load().unwrap().unwrap();
-    assert_eq!(l.blocks, bs[..5]);
+    assert_eq!(open(&l.blocks), bs[..5]);
     assert_eq!(l.start_tree.time, 1);
     // cleared (the tree state failed its check): loads as nothing; the next save starts over
     f.clear().unwrap();
@@ -411,7 +422,7 @@ fn witnesses_load_back_for_their_blocks_only() {
     let bs = compact_blocks();
     let start = bs[0].height as u32;
     let mut wf = WitnessFile::new(&d, start);
-    assert!(wf.load(&bs).unwrap().witnesses.is_empty());
+    assert!(wf.load(&pack(&bs)).unwrap().witnesses.is_empty());
     let recs: Vec<(u32, [u8; 32], Vec<u8>)> = bs[..5]
         .iter()
         .map(|b| (b.height as u32, hash_of(b), vec![b.height as u8; 40]))
@@ -419,20 +430,20 @@ fn witnesses_load_back_for_their_blocks_only() {
     assert_eq!(wf.append(&recs[..3]).unwrap(), 3);
     assert_eq!(wf.append(&recs[3..]).unwrap(), 2);
     let mut again = WitnessFile::new(&d, start);
-    let l = again.load(&bs).unwrap();
+    let l = again.load(&pack(&bs)).unwrap();
     assert_eq!(l.witnesses.len(), 5);
     for (h, _, w) in &recs {
         assert_eq!(&l.witnesses[h], w);
     }
     assert_eq!((l.dropped, l.cut), (0, 0));
     // the blocks of the file are fewer now: their witnesses only
-    let l = WitnessFile::new(&d, start).load(&bs[..2]).unwrap();
+    let l = WitnessFile::new(&d, start).load(&pack(&bs[..2])).unwrap();
     assert_eq!(l.witnesses.len(), 2);
     // a later record of a height wins
     let mut wf = WitnessFile::new(&d, start);
-    wf.load(&bs[..2]).unwrap();
+    wf.load(&pack(&bs[..2])).unwrap();
     wf.append(&[(start, hash_of(&bs[0]), vec![9; 50])]).unwrap();
-    let l = WitnessFile::new(&d, start).load(&bs[..2]).unwrap();
+    let l = WitnessFile::new(&d, start).load(&pack(&bs[..2])).unwrap();
     assert_eq!(l.witnesses[&start], vec![9; 50]);
 }
 
@@ -442,7 +453,7 @@ fn witness_of_a_replaced_block_is_dropped_and_the_file_rewritten() {
     let bs = compact_blocks();
     let start = bs[0].height as u32;
     let mut wf = WitnessFile::new(&d, start);
-    wf.load(&bs).unwrap();
+    wf.load(&pack(&bs)).unwrap();
     let mut recs: Vec<(u32, [u8; 32], Vec<u8>)> = bs[..8]
         .iter()
         .map(|b| (b.height as u32, hash_of(b), vec![1; 100]))
@@ -454,7 +465,7 @@ fn witness_of_a_replaced_block_is_dropped_and_the_file_rewritten() {
     wf.append(&recs).unwrap();
     let path = d.join(format!("witness-{start}.bin"));
     let before = fs::read(&path).unwrap();
-    let l = WitnessFile::new(&d, start).load(&bs).unwrap();
+    let l = WitnessFile::new(&d, start).load(&pack(&bs)).unwrap();
     let mut hs: Vec<u32> = l.witnesses.keys().copied().collect();
     hs.sort();
     assert_eq!(hs, (start..start + 5).collect::<Vec<_>>());
@@ -469,12 +480,12 @@ fn witness_of_a_replaced_block_is_dropped_and_the_file_rewritten() {
     );
     // the rewritten file loads back the same and takes appends
     let mut wf = WitnessFile::new(&d, start);
-    assert_eq!(wf.load(&bs).unwrap().witnesses, l.witnesses);
+    assert_eq!(wf.load(&pack(&bs)).unwrap().witnesses, l.witnesses);
     wf.append(&[(start + 6, hash_of(&bs[6]), vec![2; 10])])
         .unwrap();
     assert_eq!(
         WitnessFile::new(&d, start)
-            .load(&bs)
+            .load(&pack(&bs))
             .unwrap()
             .witnesses
             .len(),
@@ -482,12 +493,12 @@ fn witness_of_a_replaced_block_is_dropped_and_the_file_rewritten() {
     );
     // a few stale records (under a quarter of the file) are left in place
     let mut wf = WitnessFile::new(&d, start);
-    wf.load(&bs).unwrap();
+    wf.load(&pack(&bs)).unwrap();
     let mut stale = hash_of(&bs[7]);
     stale[0] ^= 1;
     wf.append(&[(start + 7, stale, vec![3; 10])]).unwrap();
     let before = fs::read(&path).unwrap();
-    let l = WitnessFile::new(&d, start).load(&bs).unwrap();
+    let l = WitnessFile::new(&d, start).load(&pack(&bs)).unwrap();
     assert_eq!((l.witnesses.len(), l.dropped), (6, 0));
     assert_eq!(fs::read(&path).unwrap(), before);
 }
@@ -498,7 +509,7 @@ fn partial_witness_record_is_cut_off_and_foreign_files_are_left_alone() {
     let bs = compact_blocks();
     let start = bs[0].height as u32;
     let mut wf = WitnessFile::new(&d, start);
-    wf.load(&bs).unwrap();
+    wf.load(&pack(&bs)).unwrap();
     wf.append(&[
         (start, hash_of(&bs[0]), vec![1; 30]),
         (start + 1, hash_of(&bs[1]), vec![2; 30]),
@@ -510,24 +521,24 @@ fn partial_witness_record_is_cut_off_and_foreign_files_are_left_alone() {
     let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
     f.write_all(&[100, 0, 0, 0, 1, 2, 3]).unwrap();
     drop(f);
-    let l = WitnessFile::new(&d, start).load(&bs).unwrap();
+    let l = WitnessFile::new(&d, start).load(&pack(&bs)).unwrap();
     assert_eq!((l.witnesses.len(), l.cut), (2, 7));
     assert_eq!(fs::read(&path).unwrap(), good);
     // a record too short to hold height and hash ends the read there
     let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
     f.write_all(&[3, 0, 0, 0, 1, 2, 3]).unwrap();
     drop(f);
-    let l = WitnessFile::new(&d, start).load(&bs).unwrap();
+    let l = WitnessFile::new(&d, start).load(&pack(&bs)).unwrap();
     assert_eq!((l.witnesses.len(), l.cut), (2, 7));
     assert_eq!(fs::read(&path).unwrap(), good);
     // a witness file for another first height, or another kind of file: left alone
     let other = d.join(format!("witness-{}.bin", start + 1));
     fs::copy(&path, &other).unwrap();
-    assert!(WitnessFile::new(&d, start + 1).load(&bs).is_err());
+    assert!(WitnessFile::new(&d, start + 1).load(&pack(&bs)).is_err());
     assert_eq!(fs::read(&other).unwrap(), good);
     let blocks_like = b"vlc-blocks-v1\0\0\0rest".to_vec();
     fs::write(&path, &blocks_like).unwrap();
-    assert!(WitnessFile::new(&d, start).load(&bs).is_err());
+    assert!(WitnessFile::new(&d, start).load(&pack(&bs)).is_err());
     assert_eq!(fs::read(&path).unwrap(), blocks_like);
 }
 
@@ -537,7 +548,7 @@ fn appending_to_a_witness_file_that_was_not_loaded_starts_it_afresh() {
     let bs = compact_blocks();
     let start = bs[0].height as u32;
     let mut wf = WitnessFile::new(&d, start);
-    wf.load(&bs).unwrap();
+    wf.load(&pack(&bs)).unwrap();
     wf.append(&[(start, hash_of(&bs[0]), vec![1; 300])])
         .unwrap();
     // a second writer that never read the file replaces it instead of writing into it
@@ -585,11 +596,11 @@ fn files_cut_inside_their_prefix_count_as_empty() {
         fs::write(&wp, &wb[..n]).unwrap();
         let mut f = WitnessFile::new(&d, H0);
         assert!(
-            f.load(&bs).unwrap().witnesses.is_empty(),
+            f.load(&pack(&bs)).unwrap().witnesses.is_empty(),
             "witness file cut at {n}"
         );
         f.append(&[(H0, hash_of(&bs[0]), vec![2; 40])]).unwrap();
-        let l = WitnessFile::new(&d, H0).load(&bs).unwrap();
+        let l = WitnessFile::new(&d, H0).load(&pack(&bs)).unwrap();
         assert_eq!(l.witnesses[&H0], vec![2; 40]);
     }
     for n in [0usize, 1, 16, 30, PREFIX as usize - 1] {

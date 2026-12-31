@@ -29,6 +29,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use prost::Message;
 use zwitness_core::compact::CompactBlock;
@@ -40,7 +41,7 @@ use zwitness_core::util::verify_threads;
 use zwitness_p2p::sync::Checkpoint;
 
 use crate::rpc::TreeState;
-use crate::state::{Verified, WitnessRecord};
+use crate::state::{PackedBlock, Verified, WitnessRecord};
 
 const MAGIC: &[u8; 16] = b"vlc-headers-v1\0\0";
 const PREFIX: u64 = 16 + 4 + 32;
@@ -249,7 +250,7 @@ pub struct BlockFile {
 pub struct LoadedBlocks {
     pub start_tree: TreeState,
     /// Blocks from the first height up, consecutive heights.
-    pub blocks: Vec<CompactBlock>,
+    pub blocks: Vec<Arc<PackedBlock>>,
     /// Bytes cut off the end (a partial or unreadable record, or a height out of order).
     pub cut: u64,
     /// Size of the file as read.
@@ -429,15 +430,15 @@ impl BlockFile {
             let Ok(cb) = CompactBlock::decode(b.as_slice()) else {
                 break;
             };
-            let Ok(hash) = <[u8; 32]>::try_from(cb.hash.as_slice()) else {
+            let Some(packed) = PackedBlock::new(&cb) else {
                 break;
             };
             if cb.height != (self.start as u64 + blocks.len() as u64) {
                 break;
             }
-            self.blocks.push((hash, self.end));
+            self.blocks.push((packed.hash(), self.end));
             self.end += 4 + b.len() as u64;
-            blocks.push(cb);
+            blocks.push(Arc::new(packed));
         }
         let cut = bytes - self.end;
         if cut > 0 {
@@ -524,7 +525,7 @@ impl BlockFile {
         // by their verified headers, so the last shared height decides)
         let both = self.blocks.len().min(v.blocks.len());
         let mut same = both;
-        while same > 0 && self.blocks[same - 1].0.as_slice() != v.blocks[same - 1].block.hash {
+        while same > 0 && self.blocks[same - 1].0 != v.blocks[same - 1].block.hash() {
             same -= 1;
         }
         if same < both {
@@ -550,16 +551,9 @@ impl BlockFile {
         let mut added = Vec::with_capacity(checked - from);
         let mut result = Ok(());
         for b in &v.blocks[from..checked] {
-            let hash: [u8; 32] = match b.block.hash.as_slice().try_into() {
-                Ok(h) => h,
-                Err(_) => {
-                    result = Err(self.err("stored block without a 32-byte hash"));
-                    break;
-                }
-            };
-            match record(&mut w, &b.block.encode_to_vec()) {
+            match record(&mut w, b.block.bytes()) {
                 Ok(n) => {
-                    added.push((hash, at));
+                    added.push((b.block.hash(), at));
                     at += n;
                 }
                 Err(e) => {
@@ -630,7 +624,7 @@ impl WitnessFile {
     /// least a quarter of the file is records that match nothing, the file is rewritten with
     /// only the matching ones. `Err`: not a witness file for this first height, or unreadable;
     /// it is left alone.
-    pub fn load(&mut self, blocks: &[CompactBlock]) -> Result<LoadedWitnesses, String> {
+    pub fn load(&mut self, blocks: &[Arc<PackedBlock>]) -> Result<LoadedWitnesses, String> {
         self.end = 0;
         let mut out = LoadedWitnesses {
             witnesses: HashMap::new(),
@@ -677,7 +671,7 @@ impl WitnessFile {
         let mut live_bytes = WITNESS_PREFIX;
         for (h, (hash, w)) in records {
             let i = h.wrapping_sub(self.start) as usize;
-            if h >= self.start && blocks.get(i).is_some_and(|b| b.hash.as_slice() == hash) {
+            if h >= self.start && blocks.get(i).is_some_and(|b| b.hash() == hash) {
                 live_bytes += 4 + 36 + w.len() as u64;
                 out.witnesses.insert(h, w);
             }
@@ -699,7 +693,7 @@ impl WitnessFile {
     /// Writes the file anew (next to it first, then renamed over it) with `witnesses`.
     fn rewrite(
         &mut self,
-        blocks: &[CompactBlock],
+        blocks: &[Arc<PackedBlock>],
         witnesses: &HashMap<u32, Vec<u8>>,
     ) -> Result<(), String> {
         let tmp = self.path.with_extension("bin.new");
@@ -712,8 +706,8 @@ impl WitnessFile {
             w.write_all(WITNESS_MAGIC)?;
             w.write_all(&self.start.to_le_bytes())?;
             for h in heights {
-                let hash = &blocks[(h - self.start) as usize].hash;
-                end += record(&mut w, &witness_record(h, hash, &witnesses[&h]))?;
+                let hash = blocks[(h - self.start) as usize].hash();
+                end += record(&mut w, &witness_record(h, &hash, &witnesses[&h]))?;
             }
             sync(&w.into_inner().map_err(|e| e.into_error())?.0)
         })();
@@ -777,7 +771,6 @@ fn witness_record(h: u32, hash: &[u8], w: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod fault_tests {
     use std::fs;
-    use std::sync::Arc;
 
     use zwitness_core::history::TreeRoots;
     use zwitness_p2p::sync::Checkpoint;
@@ -860,11 +853,14 @@ mod fault_tests {
             }),
             blocks: (0..n)
                 .map(|i| StoredBlock {
-                    block: Arc::new(CompactBlock {
-                        height: 1000 + i as u64,
-                        hash: vec![i as u8 + 1; 32],
-                        ..Default::default()
-                    }),
+                    block: Arc::new(
+                        PackedBlock::new(&CompactBlock {
+                            height: 1000 + i as u64,
+                            hash: vec![i as u8 + 1; 32],
+                            ..Default::default()
+                        })
+                        .unwrap(),
+                    ),
                     txids: vec![],
                     roots: TreeRoots {
                         sapling: z,
@@ -893,7 +889,7 @@ mod fault_tests {
         assert_eq!(len(f.path()), n);
         assert_eq!(f.save(&verified(10, 10)).unwrap(), 6);
         let l = BlockFile::new(&d, 1000).load().unwrap().unwrap();
-        let hs: Vec<u64> = l.blocks.iter().map(|b| b.height).collect();
+        let hs: Vec<u64> = l.blocks.iter().map(|b| b.open().height).collect();
         assert_eq!(hs, (1000..1010).collect::<Vec<_>>());
     }
 
@@ -909,12 +905,13 @@ mod fault_tests {
         FAIL_AFTER.set(None);
         assert_eq!(len(f.path()), n);
         assert_eq!(f.append(&[rec(1002), rec(1003)]).unwrap(), 2);
-        let blocks: Vec<CompactBlock> = (1000..1004u32)
+        let blocks: Vec<Arc<PackedBlock>> = (1000..1004u32)
             .map(|h| CompactBlock {
                 height: h as u64,
                 hash: vec![h as u8; 32],
                 ..Default::default()
             })
+            .map(|b| Arc::new(PackedBlock::new(&b).unwrap()))
             .collect();
         let l = WitnessFile::new(&d, 1000).load(&blocks).unwrap();
         assert_eq!((l.witnesses.len(), l.dropped, l.cut), (4, 0, 0));
@@ -937,7 +934,7 @@ mod fault_tests {
         assert_eq!(f.save(&verified(10, 10)).unwrap(), 10);
         let l = BlockFile::new(&d, 1000).load().unwrap().unwrap();
         assert_eq!(l.start_tree, verified(1, 1).start_tree.unwrap());
-        let hs: Vec<u64> = l.blocks.iter().map(|b| b.height).collect();
+        let hs: Vec<u64> = l.blocks.iter().map(|b| b.open().height).collect();
         assert_eq!(hs, (1000..1010).collect::<Vec<_>>());
         assert_eq!(l.cut, 0);
     }
@@ -956,12 +953,13 @@ mod fault_tests {
         );
         let old = fs::read(f.path()).unwrap();
         // only the first record's block is still stored: three of four records are dropped
-        let blocks: Vec<CompactBlock> = (1000..1004u32)
+        let blocks: Vec<Arc<PackedBlock>> = (1000..1004u32)
             .map(|h| CompactBlock {
                 height: h as u64,
                 hash: vec![if h == 1000 { h as u8 } else { 0xee }; 32],
                 ..Default::default()
             })
+            .map(|b| Arc::new(PackedBlock::new(&b).unwrap()))
             .collect();
         FAIL_AFTER.set(Some(30));
         assert!(WitnessFile::new(&d, 1000).load(&blocks).is_err());
@@ -1005,11 +1003,12 @@ mod fault_tests {
     fn branch(v: &Verified, i: usize, longer: bool) -> Verified {
         let mut out = verified(v.blocks.len(), v.blocks.len());
         for (j, b) in out.blocks.iter_mut().enumerate().skip(i) {
-            let b = Arc::make_mut(&mut b.block);
-            b.hash = vec![0x80 | j as u8; 32];
+            let mut cb = b.block.open();
+            cb.hash = vec![0x80 | j as u8; 32];
             if longer {
-                b.prev_hash = vec![9; 32];
+                cb.prev_hash = vec![9; 32];
             }
+            b.block = Arc::new(PackedBlock::new(&cb).unwrap());
         }
         out
     }
@@ -1108,12 +1107,13 @@ mod fault_tests {
     #[test]
     fn witness_file_keeps_what_was_appended_through_every_fault() {
         let rec = |h: u32, n: usize| (h, [h as u8; 32], vec![h as u8; n]);
-        let blocks: Vec<CompactBlock> = (1000..1010u32)
+        let blocks: Vec<Arc<PackedBlock>> = (1000..1010u32)
             .map(|h| CompactBlock {
                 height: h as u64,
                 hash: vec![h as u8; 32],
                 ..Default::default()
             })
+            .map(|b| Arc::new(PackedBlock::new(&b).unwrap()))
             .collect();
         let mut bad = Vec::new();
         let d = dir("wit-any");

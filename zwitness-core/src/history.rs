@@ -22,6 +22,8 @@
 //! This version handles the NU7 and NU8 epochs (ZIP 221 V3 nodes), each from its activation
 //! block.
 
+use std::borrow::Borrow;
+
 use incrementalmerkletree::frontier::Frontier;
 use incrementalmerkletree::{Hashable, Level, Position};
 use orchard::tree::MerkleHashOrchard;
@@ -595,10 +597,14 @@ impl EpochHistory {
     /// result equals appending the blocks to [`Self::new_epoch`] (with its tree states),
     /// except that [`Self::completed_subtrees`] is empty. Wrong roots for earlier blocks give a
     /// different history root, which the next [`Self::check_next_header`] rejects.
-    pub fn restore(
+    ///
+    /// The blocks are taken one at a time, so the caller need not hold them all.
+    pub fn restore<'a>(
         epoch_start: u32,
         mark: &TreeMark,
-        blocks: &[(u32, &BlockHeader, &CompactBlock, TreeRoots)],
+        blocks: impl ExactSizeIterator<
+            Item = (u32, &'a BlockHeader, impl Borrow<CompactBlock>, TreeRoots),
+        >,
     ) -> Result<Self> {
         let supported = [
             nu_activation(NetworkUpgrade::Nu7),
@@ -630,25 +636,26 @@ impl EpochHistory {
             completed: Default::default(),
             timing: AppendTiming::default(),
         };
-        for (k, (height, header, cb, roots)) in blocks.iter().enumerate() {
-            if *height != epoch_start + k as u32 {
+        for (k, (height, header, cb, roots)) in blocks.enumerate() {
+            let cb = cb.borrow();
+            if height != epoch_start + k as u32 {
                 return Err(Error::Mismatch {
-                    height: *height,
+                    height,
                     what: "restore: blocks must be consecutive from the epoch start",
                 });
             }
-            if u32::from(branch_id_at(*height)) != h.branch_id {
+            if u32::from(branch_id_at(height)) != h.branch_id {
                 return Err(Error::Unsupported(format!(
                     "height {height} is outside this epoch"
                 )));
             }
-            let counts = if *height <= mark.height {
+            let counts = if height <= mark.height {
                 leaf_counts(cb)
             } else {
-                h.add_commitments(*height, cb)?
+                h.add_commitments(height, cb)?
             };
-            h.add_history(*height, header, counts, *roots)?;
-            h.roots_now = Some(*roots);
+            h.add_history(height, header, counts, roots)?;
+            h.roots_now = Some(roots);
         }
         h.completed = Default::default();
         // also when nothing was appended after the mark: the mark's frontiers must give the

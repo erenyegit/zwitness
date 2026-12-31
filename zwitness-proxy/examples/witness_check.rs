@@ -201,11 +201,14 @@ fn main() {
         .expect("header file")
         .chain;
     let start = cfg.start_height();
-    let blocks = BlockFile::new(&dir, start)
+    let blocks: Vec<CompactBlock> = BlockFile::new(&dir, start)
         .load()
         .unwrap()
         .expect("block file")
-        .blocks;
+        .blocks
+        .iter()
+        .map(|b| b.open())
+        .collect();
     eprintln!("{} compact blocks from {start}", blocks.len());
     let (tx, rx) = mpsc::channel();
     for (addr, _) in resolve_mainnet() {

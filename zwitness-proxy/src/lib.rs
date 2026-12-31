@@ -164,6 +164,9 @@ pub struct Config {
     /// Directory for the header, block and witness files (`store`); `None`: keep nothing on
     /// disk.
     pub data_dir: Option<std::path::PathBuf>,
+    /// Blocks read from the data dir that are checked and stored in one piece. Up to as many
+    /// more are opened meanwhile.
+    pub disk_piece: usize,
 }
 
 impl Config {
@@ -187,6 +190,7 @@ impl Config {
             max_checks_waiting: 256,
             check_wait: Duration::from_secs(8),
             data_dir: None,
+            disk_piece: 1_000,
         }
     }
 
