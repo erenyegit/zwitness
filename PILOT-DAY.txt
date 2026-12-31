@@ -146,5 +146,47 @@ FIXED BEFORE THE RUN (SHA-256)
   ui/ui.sh           01cd9a719ee5ba5008314f4a552e3b160b4c6e220a01e7fa2db48bf9024fab8a
 The tools hold paths of one machine and are kept there with the raw records, not in this repository.
 
+ADDED WHILE THE RUN WAS GOING ON, 2026-12-31, about seven hours after T0
+Everything above is as it was before the run, and nothing that runs was changed. An outside review (Codex) of the tools
+found two weak places. Both are real. The answer to them is two more checks, written during the run and before its
+result was known. They are not among the tools fixed before the run, and what they say is reported beside the judge's
+verdict, not instead of it.
+
+1. day.sh writes down the exit code of each part, but its own is always 0. With run 0, judge 1, final 0 it still ends
+   with 0. So does run.py after "ended early": "run 0" only means that the script did not crash. Neither is a verdict.
+   whole.py looks at each part from the records: the fixed program, plan and tools; the same run as seen on the way (T0
+   and the first bytes of its records); 24 h and "done"; all six events with their real times and lengths, also in the
+   relay's own log; no limit passed, the observer never silent; the judge's words and code, and the same words when it
+   is run again; both comparisons with heights, block hash, rows, checkpoints and roots, made after this run's
+   end. Anything wrong: exit 1. Anything missing: exit 2. The judge itself does not check how long a cut or a pause was.
+2. judge.py lets the wallet be above the served height if that height is served up to 5 s later. The plan says "never
+   above what was served" and does not mention this. The reason was that one look reads /health first and the wallet a
+   moment later, under one time. That explains about one look (1 s), not 5 s. It could hide a wallet that had a block
+   up to 5 s before zwitness reported it. It also looks at the lowest of the wallet's pools only, and passes over looks
+   at which the wallet file could not be read.
+   heights.py asks the same without the 5 s, for the highest pool, and counts unread looks. Its answer is "held",
+   "broken" or "not decided": looks without a change are not written down, so the records alone cannot always say what
+   came first. "Not decided" is then the result, no pass and no fault of zwitness.
+   In the judge's own test data the start counts up to 5549 while the run ends at 5160. So in that data the rule could not
+   fail near the end at all, whatever the tolerance. In the records of the run the start counts up from below.
+
+Their own test: 1 good run accepted; 47 runs with one fault each not accepted, for the reason meant; 12 cases for the heights.
+  whole.py           f6b18fad95ad63056ac9d241cee4e03ff8df8804a4a286cb42aa9e7cce84a2db
+  heights.py         ed6809cbf0a4e032fc88ce709c9f126d6c331018e5a4800d14f5106083571931
+  after_selftest.py  1a308f4f34269a4aa9307103351898fccca6b2dd67b18953f45ecf0dc98942bc
+  fixed.json         0039f39d0a6d080e14da10ad29d1486fd71f4fa6f7b9c7a9c18796bb8cbb2390
+
+What final.sh calls was not in the list above. These hashes were taken at 17:36 UTC, seven hours after T0 and before the
+comparisons, so they show what was used at the end, not that it was the same before the run. same_height.sh, wallet_gate.py and
+tree_roots.rs are those of tools/ at 1d2a459.
+  zcash-devtool      49882bc4571349151de11e1a1c903eaeb973135c53f9ee8ad7bc241b89e80bee  (source 952200c3)
+  tree_roots         9aec1a1dfe1656e0c53e0479bbbc60e621310406f68c85658b213cb3f8967b73  (built in the same place)
+  same_height.sh     cf2a4be93891ac170c861caf0aded47149ae78e18eab3a018a1e3be3b24ef01a
+  wallet_gate.py     654ca16c6ae680f3fa3deff2063e6ea6802b06a26f4e8ea2f1bed4fe1d528308
+  Zkool AppImage     fb2fa8997e8f46aa9a64d6ef30a173d9a08cc84df788117f9e0647caf819341b
+
+What that review covered: the CI results of the last source, the changed tests, that the plan was committed before the run, the
+hashes, and the first part of the run. It did not check the whole pilot.
+
 RESULTS
 None yet. Until 24 hours are over and both comparisons are made, nothing here says that the run passed.
