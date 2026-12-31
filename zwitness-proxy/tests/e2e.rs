@@ -255,6 +255,8 @@ struct HeldBack {
     headers: AtomicUsize,
     /// whether a `BreaksOff` peer sent the first headers of a sync
     began: AtomicBool,
+    /// a `FromNu7` peer hangs up on whoever connects
+    away: AtomicBool,
 }
 
 /// Two peers that share a piece of 30 blocks: neither sends a block of it before both were asked
@@ -377,6 +379,9 @@ fn fake_peer_kind(kind: PeerKind) -> (SocketAddr, Arc<AtomicUsize>) {
 static GETHEADERS: AtomicUsize = AtomicUsize::new(0);
 
 fn serve_peer(mut s: std::net::TcpStream, kind: PeerKind, getdata: Arc<AtomicUsize>) {
+    if matches!(kind, PeerKind::FromNu7(held) if held.away.load(SeqCst)) {
+        return;
+    }
     let first = match kind {
         PeerKind::FromNu7(_) => NU7_END,
         _ => H0,
@@ -5675,6 +5680,124 @@ async fn start_before_nu8_pieces(
     })
     .await;
     (w, shared)
+}
+
+/// Waits for the end of the next round that fails, and takes its error. The round must not go on
+/// waiting for a peer when none is connected and no search is under way: 10 s is far more than
+/// the rest of such a round takes here, and far less than what a check waits for a busy peer.
+async fn round_without_peers(shared: &Shared, held: &HeldBack) -> String {
+    let (begin, asked) = (Instant::now(), held.asked.load(SeqCst));
+    loop {
+        if let Some(e) = shared.v.write().unwrap().last_error.take() {
+            return e;
+        }
+        assert!(
+            begin.elapsed() < std::time::Duration::from_secs(10),
+            "the round does not end: it waits for a peer: {}, connected: {}, asked since: {}",
+            shared.peers.syncer_waits(),
+            shared.peers.connected(),
+            held.asked.load(SeqCst) - asked,
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
+/// Blocks up to the end of the epoch are stored, not checked, and not given out.
+async fn assert_waits_for_the_epoch_end(
+    w: &mut CompactTxStreamerClient<Channel>,
+    shared: &Shared,
+    error: &str,
+) {
+    let want = format!("commitment check of block {H0} not settled (no copy passed; 0 of 0 ");
+    assert!(error.starts_with(&want), "{error}");
+    let kind = health::report(shared).last_error.map(|(kind, _)| kind);
+    assert_eq!(kind, Some(ErrorKind::NoPeer));
+    {
+        let v = shared.v.read().unwrap();
+        assert_eq!((v.store_tip(), v.checked_tip), (Some(H0 - 1), None));
+        assert!(!v.caught_up);
+    }
+    for h in [NU7_END, H0 - 1] {
+        let e = soon(w.get_block(block_id(h))).await.unwrap_err();
+        assert_eq!(e.code(), Code::Unavailable, "{h}: {e}");
+    }
+    let e = soon(w.get_latest_block(ChainSpec {})).await.unwrap_err();
+    assert_eq!(e.code(), Code::Unavailable, "{e}");
+}
+
+/// No peer has the block that checks the end of the epoch: both are asked and dropped. The round
+/// ends then, and does not wait for a peer that nobody looks for. The next rounds connect again,
+/// and once a peer has the block, all goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_ends_when_its_last_peer_is_gone() {
+    let held: &'static HeldBack = Box::leak(Box::default());
+    held.height.store(H0, SeqCst);
+    let (mut w, shared) = start_before_nu8(Mode::Honest, held, None).await;
+    wait_state(&shared, "asked both peers", |_| {
+        held.asked.load(SeqCst) >= 2
+    })
+    .await;
+    let e = round_without_peers(&shared, held).await;
+    assert_waits_for_the_epoch_end(&mut w, &shared, &e).await;
+    held.height.store(0, SeqCst);
+    wait_tip(&mut w, UP_TIP).await;
+}
+
+/// A restart with blocks on disk while every peer hangs up: each round ends without waiting for
+/// one, nothing unchecked is given out, and the round after the peers are back goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_without_peers_does_not_wait_in_each_round() {
+    let d = data_dir("no-peers");
+    let held = Box::leak(Box::default());
+    let (mut w, _) = start_before_nu8(Mode::Honest, held, Some(d.clone())).await;
+    wait_tip(&mut w, UP_TIP).await;
+    let stored = (UP_TIP - NU7_END + 1) as usize;
+    wait_block_file(&d.join(format!("blocks-{NU7_END}.bin")), stored).await;
+
+    let held: &'static HeldBack = Box::leak(Box::default());
+    held.away.store(true, SeqCst);
+    let d = copied(&d, "no-peers-restart");
+    let (mut w, shared) = start_before_nu8(Mode::Honest, held, Some(d)).await;
+    wait_state(
+        &shared,
+        "stored the blocks up to the end of the epoch",
+        |v| v.store_tip() == Some(H0 - 1),
+    )
+    .await;
+    for _ in 0..3 {
+        let e = round_without_peers(&shared, held).await;
+        assert_waits_for_the_epoch_end(&mut w, &shared, &e).await;
+    }
+    assert_eq!(held.asked.load(SeqCst), 0);
+    held.away.store(false, SeqCst);
+    wait_tip(&mut w, UP_TIP).await;
+}
+
+/// Upstream breaks off: the blocks that were stored before that are checked in the same round.
+/// There is no second round in this test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocks_stored_before_upstream_breaks_off_are_checked_in_that_round() {
+    let valve = Arc::new(Valve {
+        upto: CUT.into(),
+        ..Default::default()
+    });
+    let clock = Box::new(SystemClock::default());
+    let peers = [PeerKind::Honest; 2];
+    let (mut w, _, shared) =
+        start_peers_valve(Mode::Limited, &peers, 64, None, clock, valve.clone(), |c| {
+            c.poll = std::time::Duration::from_secs(600)
+        })
+        .await;
+    wait_state(&shared, "ended the round", |v| v.last_error.is_some()).await;
+    assert_eq!(valve.cut.load(SeqCst), 1);
+    {
+        let v = shared.v.read().unwrap();
+        let e = v.last_error.as_ref().unwrap();
+        assert!(e.contains("upstream GetBlockRange"), "{e}");
+        assert_eq!((v.store_tip(), v.checked_tip), (Some(CUT), Some(CUT)));
+    }
+    let got = soon(range(&mut w, H0, CUT, vec![])).await.unwrap();
+    assert_eq!(got.len() as u32, CUT - H0 + 1);
 }
 
 /// Two proxies hold the same blocks in the same order, and the same of everything made from them.

@@ -81,8 +81,32 @@ impl PeerPool {
     /// not to a full-block check. Wallet requests can keep every peer busy, and without new
     /// headers the proxy would fall behind.
     pub fn take_first(&self, avoid: &[SocketAddr], wait: Duration) -> Option<Peer> {
+        self.wait_first(avoid, wait, |_| false)
+    }
+
+    /// [`Self::take_first`] that does not wait when no peer is connected and no search for one is
+    /// under way.
+    pub fn take_first_if_any(&self, avoid: &[SocketAddr], wait: Duration) -> Option<Peer> {
+        self.wait_first(avoid, wait, Self::nobody_can_come)
+    }
+
+    /// No peer is connected, idle or busy, and no search for one is under way. This holds for
+    /// one moment: while `searches` is locked no search begins or ends, and only a search adds
+    /// peers, before it ends. One that begins later is not foreseen.
+    fn nobody_can_come(&self) -> bool {
+        // locked in this order, as in `refill`
+        let s = self.searches.lock().unwrap();
+        s.begun == s.ended && self.connected() == 0
+    }
+
+    fn wait_first(
+        &self,
+        avoid: &[SocketAddr],
+        wait: Duration,
+        give_up: impl Fn(&Self) -> bool,
+    ) -> Option<Peer> {
         self.inner.lock().unwrap().first.push(avoid.to_vec());
-        let p = self.wait_for(avoid, wait, true);
+        let p = self.wait_for(avoid, wait, true, give_up);
         let mut g = self.inner.lock().unwrap();
         let i = g.first.iter().position(|a| a == avoid);
         g.first.swap_remove(i.expect("added above"));
@@ -102,12 +126,19 @@ impl PeerPool {
     /// Takes an idle peer whose address is not in `avoid`, waiting up to `wait` for one to
     /// come back. Returns `None` at once when every connected peer is in `avoid`.
     pub fn take_except(&self, avoid: &[SocketAddr], wait: Duration) -> Option<Peer> {
-        self.wait_for(avoid, wait, false)
+        self.wait_for(avoid, wait, false, |_| false)
     }
 
     /// Unless `first`, leaves an idle peer to each waiting caller of `take_first`, but none that
-    /// it does not want: such a peer would be idle until that caller is done.
-    fn wait_for(&self, avoid: &[SocketAddr], wait: Duration, first: bool) -> Option<Peer> {
+    /// it does not want: such a peer would be idle until that caller is done. `give_up` is asked
+    /// each time no peer was there.
+    fn wait_for(
+        &self,
+        avoid: &[SocketAddr],
+        wait: Duration,
+        first: bool,
+        give_up: impl Fn(&Self) -> bool,
+    ) -> Option<Peer> {
         let end = Instant::now() + wait;
         loop {
             {
@@ -122,7 +153,7 @@ impl PeerPool {
                     return None;
                 }
             }
-            if Instant::now() >= end {
+            if give_up(self) || Instant::now() >= end {
                 return None;
             }
             thread::sleep(Duration::from_millis(100));
@@ -253,12 +284,182 @@ impl PeerPool {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{TcpListener, TcpStream};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::{Duration, Instant};
+
+    use zwitness_p2p::{Peer, codec};
 
     use super::PeerPool;
     use crate::PeerSource;
+
+    // only so that a mistake cannot make a test wait forever
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    fn pool(peers: Vec<SocketAddr>) -> PeerPool {
+        PeerPool::new(PeerSource::Fixed(peers), 8, LIMIT)
+    }
+
+    /// A peer that says when it is asked for the handshake, and answers it or hangs up when the
+    /// test says so.
+    fn gated_peer() -> (SocketAddr, Receiver<()>, Sender<bool>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let ((asks, asked), (answer, answers)) = (channel(), channel());
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                codec::read_message(&mut s).unwrap().unwrap();
+                asks.send(()).unwrap();
+                match answers.recv() {
+                    Ok(true) => {
+                        let v = codec::version_payload(7, 1_800_000_000, "/fake:0/", 1);
+                        let m = [codec::encode("version", &v), codec::encode("verack", &[])];
+                        std::io::Write::write_all(&mut s, &m.concat()).unwrap();
+                        open.push(s);
+                    }
+                    Ok(false) => {}
+                    Err(_) => return,
+                }
+            }
+        });
+        (addr, asked, answer)
+    }
+
+    /// What `take_first_if_any` does, with `look` before each decision. The peer, and what was
+    /// decided each time there was none: true is the last one, and ends the wait.
+    fn waits(pool: &PeerPool, look: impl Fn(usize)) -> (Option<Peer>, Vec<bool>) {
+        let said = std::cell::RefCell::new(Vec::new());
+        let p = pool.wait_first(&[], LIMIT, |p| {
+            look(said.borrow().len());
+            let r = p.nobody_can_come();
+            said.borrow_mut().push(r);
+            r
+        });
+        (p, said.into_inner())
+    }
+
+    /// [`waits`] on another thread; `then` runs when it has looked twice in vain.
+    fn waits_until(pool: &PeerPool, then: impl FnOnce()) -> (Option<Peer>, Vec<bool>) {
+        let (tx, looks) = channel();
+        std::thread::scope(|t| {
+            let w = t.spawn(move || {
+                waits(pool, |n| {
+                    let _ = tx.send(n);
+                })
+            });
+            while looks.recv_timeout(LIMIT).expect("goes on waiting") < 1 {}
+            then();
+            w.join().unwrap()
+        })
+    }
+
+    fn gave_up_at_last(said: &[bool]) -> bool {
+        said.iter().position(|r| *r) == Some(said.len() - 1)
+    }
+
+    #[test]
+    fn nobody_is_not_waited_for() {
+        let pool = pool(vec![]);
+        let (p, said) = waits(&pool, |_| ());
+        assert!(p.is_none());
+        assert_eq!(said, [true], "looked again though nobody can come");
+        let t0 = Instant::now();
+        assert!(pool.take_first_if_any(&[], LIMIT).is_none());
+        assert!(t0.elapsed() < LIMIT / 2, "waited for nobody");
+        assert!(!pool.syncer_waits());
+    }
+
+    #[test]
+    fn a_busy_peer_is_waited_for_until_it_is_back_or_gone() {
+        let (addr, _asked, answer) = gated_peer();
+        answer.send(true).unwrap();
+        let pool = pool(vec![addr]);
+        assert_eq!(pool.refill(), 1);
+        let busy = pool.take(Duration::ZERO).unwrap();
+        let (p, said) = waits_until(&pool, || pool.put(busy));
+        let busy = p.expect("the peer that came back");
+        assert!(said.iter().all(|r| !r), "{said:?}");
+        let (p, said) = waits_until(&pool, || pool.drop_peer(busy));
+        assert!(p.is_none());
+        assert!(gave_up_at_last(&said), "waited on for a peer that is gone");
+    }
+
+    #[test]
+    fn a_search_under_way_is_waited_for_until_it_ends() {
+        for brings in [true, false] {
+            let (addr, asked, answer) = gated_peer();
+            let pool = pool(vec![addr]);
+            std::thread::scope(|t| {
+                t.spawn(|| pool.refill_except(&[]));
+                asked.recv_timeout(LIMIT).unwrap();
+                let (p, said) = waits_until(&pool, || answer.send(brings).unwrap());
+                assert_eq!(p.map(|p| p.addr), brings.then_some(addr));
+                assert_eq!(gave_up_at_last(&said), !brings, "{said:?}");
+            });
+        }
+    }
+
+    /// The pool is empty when the wait looks, and before it decides the search adds its peer and
+    /// ends.
+    #[test]
+    fn a_peer_that_comes_as_the_search_ends_is_not_missed() {
+        let (addr, asked, answer) = gated_peer();
+        let pool = pool(vec![addr]);
+        std::thread::scope(|t| {
+            t.spawn(|| pool.refill_except(&[]));
+            asked.recv_timeout(LIMIT).unwrap();
+            let (p, said) = waits(&pool, |n| {
+                if n > 0 {
+                    return;
+                }
+                answer.send(true).unwrap();
+                let mut s = pool.searches.lock().unwrap();
+                while s.ended < s.begun {
+                    let (g, late) = pool.search_ended.wait_timeout(s, LIMIT).unwrap();
+                    assert!(!late.timed_out(), "the search never ended");
+                    s = g;
+                }
+            });
+            assert_eq!(p.map(|p| p.addr), Some(addr));
+            assert_eq!(said, [false]);
+        });
+    }
+
+    /// A search that is under way settles the question before the peers are counted: the count
+    /// could be from before it added one, and the search over by then.
+    #[test]
+    fn the_search_is_looked_at_before_the_peers() {
+        let (addr, asked, answer) = gated_peer();
+        let pool = pool(vec![addr]);
+        std::thread::scope(|t| {
+            t.spawn(|| pool.refill_except(&[]));
+            asked.recv_timeout(LIMIT).unwrap();
+            let peers = pool.inner.lock().unwrap(); // nobody can count or add peers
+            let (tx, decided) = channel();
+            let pool = &pool;
+            t.spawn(move || tx.send(pool.nobody_can_come()).unwrap());
+            let r = decided.recv_timeout(LIMIT / 4);
+            drop(peers);
+            answer.send(true).unwrap();
+            assert_eq!(r, Ok(false), "waits for the count of peers first");
+        });
+    }
+
+    #[test]
+    fn a_search_that_begins_later_is_for_the_next_call() {
+        let (addr, _asked, answer) = gated_peer();
+        answer.send(true).unwrap();
+        let pool = pool(vec![addr]);
+        let (p, said) = waits(&pool, |_| ());
+        assert!(p.is_none());
+        assert_eq!(said, [true]);
+        assert_eq!(pool.refill(), 1);
+        let p = pool.take_first_if_any(&[], LIMIT);
+        assert_eq!(p.map(|p| p.addr), Some(addr));
+    }
 
     /// A search can take longer than the time until the next one is due.
     #[test]
