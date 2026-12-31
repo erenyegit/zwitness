@@ -6,16 +6,18 @@ were written for those versions; only their headings were changed later.
 
 PART 0: THIS VERSION (health report, limits on checks, UTXO requests, rejected blocks, address
 histories, answers from another branch, shared last pieces, header turns, first question, lookup
-tables, packed blocks, one opening thread), 2026-12-31
+tables, packed blocks, one opening thread, no wait for nobody), 2026-12-31
 
 Source, as git object ids (compare with: git ls-tree HEAD)
   zwitness-core    3e95afa0fe51b8ad132451ee3f95e17437fe7642
   zwitness-p2p     e9d404a566e1aa85497738ba80249f3bb11da9a6
-  zwitness-proxy   ffcef71e46ef09c51d5d555093a278bcc29ae447
+  zwitness-proxy   fdaaea58a1e0fdacff8eb7d4e5c72cf1705154a5
   tools            48b4174207b03ac52da54571379d2a23de6143a0
   Cargo.lock       8b2bf39fa89cbb716a52312fbcffc8af7d03d6ff
   .github          35d6b92d61fcb8c9d3fa0dc164d6973aeeaad6fd
 Each result below names what it was made with if that is an earlier version:
+  70ca163   the version before a check without any peer stopped waiting; its program
+            023f0bfb86333c569e4ff6416097987a93c1302641b8af70b6d043c5b915df0c
   b19d320   the version before one thread opened all blocks from disk; its program
             0e7e1fac90256d9fd540fa5fd9fa3f2b15fc59803fa75c6e7ca2b4af6144b286
   d02e944   that version before tests were extended and one was added; its program
@@ -57,11 +59,11 @@ and one that only tests are built with (history::inside_epoch), and zwitness-p2p
 peer had more headers and how long its answers took.
 
 Tests and checks
-- 208 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
+- 219 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
   clippy with -D warnings (1.100.1 and 1.91.0) and doc with -D warnings gave no warnings.
 - The steps of .github/workflows/checks.yml were run on the machine above from a clean clone with
   empty Rust and cargo directories, without network after the download step, and passed. That was
-  before fifty-five tests were added and nine changed. This is not a run on GitHub: those are shown there, at
+  before sixty-six tests were added and ten changed. This is not a run on GitHub: those are shown there, at
   the commit and the pull request, and are not repeated here.
 - [04803c5, not repeated] 16 trials in which one rule of the health report and of the limits was removed
   or changed on purpose: a test failed in each. At first one was missed (turns given in order of
@@ -435,6 +437,77 @@ not promised for any of them.
 An outside review built 96325e5 from a clean clone with 1.91.0: 208 tests passed, the one that only measures was
 left out, the list of files was right, the figures above fit the records of the runs, and the two files with
 everything held (570,465,373 bytes each) were the same. After it only this file, README.md and the list of files changed.
+
+No wait for a peer that nobody looks for [tests, 2026-12-31]
+What was wrong: a round stores blocks up to the end of an epoch, and no connected peer has the block that checks that
+end. The check asks and drops all of them and fails. The round then checks once more what was stored, so that blocks
+stored before upstream broke off are not left unchecked. This second check has a new, empty list of asked peers, and
+with that list empty the wait for a peer did not look whether anybody was connected: it lasted its full 30 s, though
+only the beginning of a round, or a wallet's full-block check, looks for peers. In b19d320, whose code here is the same as in 70ca163, this was seen three
+times in three. A restart with stored blocks while no peer can be reached waits in the first check of a round too: seen
+in 70ca163 for 10 s, where the test stops looking.
+Nothing wrong was served and the error was the right one; only the next try came late.
+What is decided now, and when: each time no free peer was there, the check asks the pool whether anybody can still come. The
+pool locks the count of searches begun and ended, and while it holds that lock counts the connected peers, free or busy.
+No search can begin or end meanwhile, and a search adds its peers before it ends. So at that one moment either a search is
+under way, or all its peers are counted. The two locks are taken in the order that was already in use. If nobody can
+come the check ends with the same error as before (no_peer). A search that begins later is not foreseen; its peer
+is used in the next round.
+This concerns the first peer of a check. Once some were asked, the older rule comes first and was not changed: the wait ends
+when every connected peer has been asked already, or none is connected, whether or not a search is under way. The limit of 30 s, the search for peers and the time between rounds are as they were.
+Ten new tests. The order of events is made with channels and locks; every wait has a limit, which only ends a test
+that has gone wrong.
+  nobody connected, no search               ends after one look
+  the only peer is busy                     waited for; taken when it comes back, given up when it is dropped
+  a search is under way                     waited for; its peer is taken, or the wait ends when it brings none
+  the peer comes and the search ends        between the look for a free peer and the decision: the peer is taken
+  another thread holds the peers            a search under way is answered before the peers are counted
+  a search begins after the decision        this call has ended, the next one takes the peer
+  every connected peer was asked            ends though a search is under way (the older rule, as before)
+  a whole round loses its last peer         ends, same error and kind, nothing given out; goes on once a peer has
+                                            the block
+  a restart with stored blocks, no peer     three rounds end the same way; goes on when the peers are back
+  upstream breaks off in the middle         the blocks stored before are checked in that round; there is no second one
+With the program code of 70ca163 the two tests of whole rounds that lose their peers fail: after 10 s the round still waits,
+with no peer connected and none asked. The last test passes there too; it guards what must not be lost. The other seven are
+about the pool and call code that 70ca163 does not have.
+7 trials with one mistake each, made on purpose, and what showed it; without a mistake all pass:
+  nobody_can_come always says no            six tests: goes on looking with nobody there
+  a search under way is not looked at       gives up while the search is still under way
+  a busy peer is not counted                gives up while the only peer is busy; misses the one that came last
+  peers are counted before the lock         the answer waits for the count of peers
+  the check waits as before                 both whole rounds are still waiting after 10 s
+  no second check after a failed fetch      blocks up to 3,685,020 stored, none checked
+  the older rule is taken out               goes on waiting though every connected peer was asked
+The first six were made before a last change to one comment and before the seventh pool test. The seven new tests of the pool
+passed 100 times in a row on each compiler, the three of whole rounds 10 times, with other programs at work. How much shorter an outage is on mainnet
+was not measured. The check of the very first block still waits as before.
+
+A test that could fail without a fault [tests, 2026-12-31]
+An outside review ran all tests of c558ac0, the first form of this change, from a clean clone with 1.91.0. One failed:
+a_wallet_that_leaves_stops_the_checks_of_its_range, "0". It passed there when run alone, on c558ac0 and on
+70ca163, whose test is the same. That it passes alone does not take the failure back.
+The test asked for a range of blocks, waited 300 ms, left, and wanted at least two blocks to have been asked of the peers by
+then. Nothing made sure that the check had begun within that time. If it had not, the wallet leaves first, and
+the proxy is right to ask for nothing: 0. Shown by keeping both peers busy for 400 ms: the same line fails with the same 0.
+In 11 more runs of the old test on this machine the first block was asked for after 2 to 151 ms, and none failed: 2 alone, 4
+with all other tests beside it, and 5 like that on one or two processor cores only (the one on a single core was stopped by a limit
+of 280 s before its other tests had ended). A check that finds no free peer looks again after 100 ms, and the syncer uses
+the same two peers every 200 ms, so a few such looks are enough to pass 300 ms. That did not happen in these runs. What held
+up the check in the failed run was not recorded, so that it was this is likely but not proven.
+The test is now made of events. The syncer is held, so only the wallet's request asks for blocks, and the peers send a
+block when the test lets them. Both peers have been asked for one block each when the wallet leaves. The test sees that the
+server noticed it, by the end of the task that sent the stream; the check still has its two blocks to wait for then. One
+comes, then the other; no other block is asked for in between or after, up to the moment when nobody
+holds anything for that wallet. A second test is the case above: the wallet leaves before any block was asked for, and
+none is when the peers are free again. No fault was found in the program, and nothing in it was changed for this.
+4 trials with one mistake each in how a check is ended:
+  the end of the stream is not seen         never sees that the server noticed the wallet leaving
+  it is seen, the check is not told         block 3,685,003 is asked for after the wallet left
+  the check does not look whether it ended  the same, and in two older tests 6 requests in place of 1
+  a piece asks without looking again        both peers are asked although the wallet left before
+Both tests passed 60 times in a row on each compiler with other programs at work, and
+four times with all other tests on two cores.
 
 The first question for headers [recorded data, and four short looks at mainnet]
 In e59c448 a round asked nobody before every connection attempt of its search had ended, so one silent

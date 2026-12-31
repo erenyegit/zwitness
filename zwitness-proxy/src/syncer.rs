@@ -1144,7 +1144,7 @@ impl Syncer {
             let Some(mut p) = self
                 .shared
                 .peers
-                .take_first(&tried, Duration::from_secs(30))
+                .take_first_if_any(&tried, Duration::from_secs(30))
             else {
                 break;
             };
