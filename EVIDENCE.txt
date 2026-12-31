@@ -18,7 +18,7 @@ Source, as git object ids (compare with: git ls-tree HEAD)
 Each result below names what it was made with if that is an earlier version:
   d02e944   this version before tests were extended and one was added; its program
             dc165159f54fa3b55915036b10d843167a1327d38305fb77ec4a3722feb7e24d
-            has the same machine code and data as this version's, only names of symbols differ
+            has the same instructions as this version's; addresses and line numbers differ
   0bd139f   the version before a dropped queue of blocks from disk also dropped the piece opened ahead;
             its program 557268e2c60df3e74bd676fb6a4f39df0443bd3fc929a21c32a1199fdd544f53
   d7e1717   the version before blocks were kept packed; its program
@@ -336,8 +336,14 @@ MB are 10^6 bytes, median (most):
   given up after                       2.1 ms (17.2)              5.5 ms (50.4), its thread ended after 6.3 (68.4)
 So nobody stops the thread; it opens the rest of its piece, at most 1,000 blocks. What is given up goes back to the
 allocator, which uses it again; the memory the system shows for the process need not get smaller by it. A
-first try of this count is not used, because it took some pieces for ready before they were opened. A test in
-zwitness-proxy/src/syncer.rs checks for both cases that no block is held any more.
+first try of this count is not used, because it took some pieces for ready before they were opened.
+A test in zwitness-proxy/src/syncer.rs checks who holds the blocks. In one case the piece is ready when the queue
+is dropped, and nobody holds a block after that. In the other the test keeps the thread waiting before it opens
+anything: once the queue is dropped only the thread holds its piece, and nobody does after it was let go. An outside
+review found that an earlier form of this test did not make sure that the thread was still at work, so
+the second case could turn into the first. The test passed 300 times in a row on each compiler with other programs
+at work. It fails in the first case if the piece stays with a dropped queue, and in the second if the
+queue waits for the thread.
 Full-block proofs that were not written before the program ended: a second new test cuts the last 5 of 31 off
 the file. After the start those blocks do not count as full-checked. One that no peer has is refused as
 unavailable and still does not count; once peers have them, all are compared and served, their proofs are
@@ -353,10 +359,11 @@ written, and the next start has all 31. An older test covers a proof with a chan
   the piece opened ahead stays with a dropped queue      its blocks are still held
 In the first round of trials two of them had failed only with "never served up to 3685118" after 60 s, which does not
 say why. The test names the last error of the proxy now, and all were run again. One round in between does not
-count: a mistake in the test itself made it fail without any of these too.
+count: a mistake in the test itself made it fail without any of these too. The test for a dropped queue was
+changed once more after that, and the last of the 8 was run again with it.
 Seen on the way, not changed: when the check of an epoch end fails because no peer has the block, all of them are
-dropped, and the same round then waits 30 s for a peer in its second check, although nobody connects to one in
-that time. It has been so since the first release. It delays the next round and changes no result.
+dropped, and the same round then waits 30 s for a peer in its second check. The syncer looks for new ones only in
+the next round. It has been so since the first release. It delays that round and changes no result.
 Not tested: a full disk or a program that is killed in the middle of these steps, beyond the write faults in
 the unit tests of zwitness-proxy/src/store.rs.
 
