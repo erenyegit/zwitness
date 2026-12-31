@@ -11,11 +11,14 @@ tables, packed blocks), 2026-12-31
 Source, as git object ids (compare with: git ls-tree HEAD)
   zwitness-core    3e95afa0fe51b8ad132451ee3f95e17437fe7642
   zwitness-p2p     e9d404a566e1aa85497738ba80249f3bb11da9a6
-  zwitness-proxy   2ba14d7890958e7aef438fb7afe3503c6e6c9d08
+  zwitness-proxy   76116d643bd5ea8df4f64cd5692899aa8ac02312
   tools            48b4174207b03ac52da54571379d2a23de6143a0
   Cargo.lock       8b2bf39fa89cbb716a52312fbcffc8af7d03d6ff
   .github          35d6b92d61fcb8c9d3fa0dc164d6973aeeaad6fd
 Each result below names what it was made with if that is an earlier version:
+  d02e944   this version before tests were extended and one was added; its program
+            dc165159f54fa3b55915036b10d843167a1327d38305fb77ec4a3722feb7e24d
+            has the same instructions as this version's; addresses and line numbers differ
   0bd139f   the version before a dropped queue of blocks from disk also dropped the piece opened ahead;
             its program 557268e2c60df3e74bd676fb6a4f39df0443bd3fc929a21c32a1199fdd544f53
   d7e1717   the version before blocks were kept packed; its program
@@ -52,11 +55,11 @@ and one that only tests are built with (history::inside_epoch), and zwitness-p2p
 peer had more headers and how long its answers took.
 
 Tests and checks
-- 204 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
+- 205 tests passed on 1.97.1 and on 1.91.0; one more only measures and is not run by default. fmt,
   clippy with -D warnings (1.100.1 and 1.91.0) and doc with -D warnings gave no warnings.
 - The steps of .github/workflows/checks.yml were run on the machine above from a clean clone with
   empty Rust and cargo directories, without network after the download step, and passed. That was
-  before fifty-one tests were added and nine changed. This is not a run on GitHub: those are shown there, at
+  before fifty-two tests were added and nine changed. This is not a run on GitHub: those are shown there, at
   the commit and the pull request, and are not repeated here.
 - [04803c5, not repeated] 16 trials in which one rule of the health report and of the limits was removed
   or changed on purpose: a test failed in each. At first one was missed (turns given in order of
@@ -283,9 +286,26 @@ and only runs of the same series are to be compared. None of this was measured o
 two were missed, both in going from one piece of 1,000 blocks to the next, because the recorded blocks are
 fewer; a test was added. An outside check built 0bd139f from a clean clone with 1.91.0 (202 tests passed, the
 one that only measures was left out) and computed the medians above again from the records of the runs.
-On main since 1ad9c7a (2026-12-31), whose tree is that of 48602d3. All figures above are those of the program
-built from 0bd139f and were not measured again with 1ad9c7a. Two things changed in the program between them: the
-size of a piece is a setting (still 1,000), and a dropped queue also drops the piece opened ahead (next part).
+On main since 1ad9c7a (2026-12-31), whose tree is that of 48602d3. The figures above are those of the program
+built from 0bd139f. Measured again with the program of d02e944, d7e1717 against it, restarts in turn, median
+(least to most):
+                                      d7e1717                    d02e944
+  5 restarts each
+    memory 15 s after ready, MiB      1,645 in all 5             1,228 (1,221 to 1,236)
+    highest until ready, MiB          1,846 (1,845 to 1,846)     1,437 (1,425 to 1,445)
+    after a wallet read all, MiB      1,664 (1,663 to 1,665)     1,247 (1,247 to 1,261)
+    start until ready                 28.5 s (26.6 to 43.9)      35.5 s (25.2 to 47.7)
+  10 restarts each, for the time only
+    start until ready                 36.8 s (27.4 to 52.8)      34.4 s (32.1 to 42.0)
+    without the trees                 2.8 s (2.3 to 3.3)         3.5 s (3.2 to 3.7)
+    processor time until ready        160 s (124 to 209)         151 s (143 to 176)
+Memory was less in every pair of both series. In the first series the median time was longer, and it was longer
+in three of the five pairs, while other programs used 10 to 228 s of processor time during a run. That did not fit
+what was written here, so the second series was made for the time, with this set before it: if the median
+difference of the pairs is above 5 % of the time before, the version counts as slower. It was 2.0 s less, longer
+in four of the ten pairs, from 14.5 s less to 7.2 s more. The part without the trees was longer in all ten, by
+0.7 s in the median (0.2 to 1.3): that is what this change costs. The computing of the trees did not change, and
+its time makes up the rest of the differences. All runs are counted.
 
 Blocks from disk that stop half way [tests, 2026-12-31]
 What holds when a round ends in the middle of the blocks from disk. The blocks of a piece that were checked are
@@ -300,21 +320,50 @@ has block 3,685,000, which checks that end. The first 11 blocks are stored; the 
 settled", no block is given out, and further rounds change nothing. Then the peers have the block, and the
 same proxy goes on with the same data directory. In the end it holds what a proxy holds that was not stopped:
 blocks in order, txids, roots, sizes, subtrees, both maps, tips and which blocks are full-checked; the block
-file is the same byte for byte, and upstream was not asked for a block. Blocks replaced afterwards show that
-the marks and the history are right.
+file is the same byte for byte, and upstream was not asked for a block. A wallet gets the same answers from
+both: for the 31 blocks whose full blocks the peers of the test have, the blocks, their nullifiers, the tree state
+after each, the first and the last transaction of each, and the subtree roots of all pools and the newest block. Blocks replaced
+afterwards show that the marks and the history are right, and then the answers are the same once more.
 Found on the way: when the queue was dropped (a bad block, a reorg) the piece opened ahead was not, and stayed
-in memory as long as the program ran, because no later call came for it. That is at most 1,000 blocks; in the
-data above such a piece is 1.2 MB encoded on average and 12.9 MB at most (10^6 bytes), about five times that
-with its opened copy. No result was wrong. It is dropped with the queue now. If its thread is still at work,
-it ends by itself after that piece.
+in memory as long as the program ran, because no later call came for it. That is at most 1,000 blocks. No result
+was wrong. It is dropped with the queue now. If its thread is still at work, it ends by itself after that piece.
+Counted with an allocator that adds up what is in use, for each of the 188 pieces of the data above, one run,
+MB are 10^6 bytes, median (most):
+                                       the piece is ready         it is still being opened
+  in use, the queue and the piece      3.8 (40.2)                 0.9 (12.9), the opened copy still to come
+  left with the mistake put back       3.8 (40.2), all 188        3.8 (40.2), all 188
+  left now                             0 in all 188               0 in all 188
+  given up after                       2.1 ms (17.2)              5.5 ms (50.4), its thread ended after 6.3 (68.4)
+So nobody stops the thread; it opens the rest of its piece, at most 1,000 blocks. What is given up goes back to the
+allocator, which uses it again; the memory the system shows for the process need not get smaller by it. A
+first try of this count is not used, because it took some pieces for ready before they were opened.
+A test in zwitness-proxy/src/syncer.rs checks who holds the blocks. In one case the piece is ready when the queue
+is dropped, and nobody holds a block after that. In the other the test keeps the thread waiting before it opens
+anything: once the queue is dropped only the thread holds its piece, and nobody does after it was let go. An outside
+review found that an earlier form of this test did not make sure that the thread was still at work, so
+the second case could turn into the first. The test passed 300 times in a row on each compiler with other programs
+at work. It fails in the first case if the piece stays with a dropped queue, and in the second if the
+queue waits for the thread.
 Full-block proofs that were not written before the program ended: a second new test cuts the last 5 of 31 off
 the file. After the start those blocks do not count as full-checked. One that no peer has is refused as
 unavailable and still does not count; once peers have them, all are compared and served, their proofs are
 written, and the next start has all 31. An older test covers a proof with a changed byte.
-7 trials with one mistake each, made on purpose: a test failed in each. The piece opened ahead is taken
-without comparing it; a piece that was stored in part counts as stored, or stays in the queue whole; the end
-of an epoch is not checked; a block without a proof counts as full-checked; new proofs are not written; the
-piece opened ahead stays when the queue is dropped.
+8 trials with one mistake each, made on purpose, and what showed it in the tests; without a mistake all of them pass:
+  the piece opened ahead is taken without comparing it   other blocks come than the ones asked for
+  a piece stored in part counts as stored                )  the proxy drops the queue and asks upstream, which
+  such a piece stays in the queue whole                  )  has no blocks in this test, from 3,685,000 on
+  the end of an epoch is not checked                     the round goes on to the end without block 3,685,000
+  a block without a proof counts as full-checked         the list of full-checked blocks is too long
+  new proofs are not written                             the file stays without them, in the first run already
+  new proofs are not written after a restart             the last 5 are missing in the file
+  the piece opened ahead stays with a dropped queue      its blocks are still held
+In the first round of trials two of them had failed only with "never served up to 3685118" after 60 s, which does not
+say why. The test names the last error of the proxy now, and all were run again. One round in between does not
+count: a mistake in the test itself made it fail without any of these too. The test for a dropped queue was
+changed once more after that, and the last of the 8 was run again with it.
+Seen on the way, not changed: when the check of an epoch end fails because no peer has the block, all of them are
+dropped, and the same round then waits 30 s for a peer in its second check. The syncer looks for new ones only in
+the next round. It has been so since the first release. It delays that round and changes no result.
 Not tested: a full disk or a program that is killed in the middle of these steps, beyond the write faults in
 the unit tests of zwitness-proxy/src/store.rs.
 

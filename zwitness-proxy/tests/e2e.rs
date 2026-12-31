@@ -2321,12 +2321,15 @@ const FULL_TO: u32 = H0 + 30;
 async fn wait_tip(w: &mut CompactTxStreamerClient<Channel>, h: u32) {
     let end = Instant::now() + std::time::Duration::from_secs(60);
     loop {
-        if let Ok(r) = w.get_latest_block(ChainSpec {}).await
-            && r.into_inner().height == h as u64
-        {
+        let r = w.get_latest_block(ChainSpec {}).await;
+        let r = r.map(|r| r.into_inner().height);
+        if r.as_ref().is_ok_and(|n| *n == h as u64) {
             return;
         }
-        assert!(Instant::now() < end, "proxy never served up to {h}");
+        assert!(
+            Instant::now() < end,
+            "proxy never served up to {h}, but {r:?}"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
@@ -5695,6 +5698,60 @@ fn assert_same_blocks(a: &Shared, b: &Shared) {
     assert_eq!((stopped(&a), stopped(&b)), ((0, 0), (0, 0)));
 }
 
+/// What a wallet gets for the blocks from H0 to FULL_TO, call by call, in a form to compare.
+async fn answers(w: &mut CompactTxStreamerClient<Channel>) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let blocks = range(w, H0, FULL_TO, vec![]).await.unwrap();
+    assert_eq!(blocks.len() as u32, FULL_TO - H0 + 1);
+    let part = BlockRange {
+        start: Some(block_id(H0)),
+        end: Some(block_id(FULL_TO)),
+        ..Default::default()
+    };
+    #[allow(deprecated)] // wallets may still use it
+    let r = w.get_block_range_nullifiers(part).await.unwrap();
+    let r: Vec<_> = r.into_inner().collect::<Result<_, _>>().await.unwrap();
+    assert_eq!(r.len(), blocks.len());
+    out.push(("nullifiers".into(), format!("{r:?}")));
+    for b in &blocks {
+        let h = b.height;
+        let t = w.get_tree_state(block_id(h as u32)).await.unwrap();
+        out.push((format!("trees {h}"), format!("{:?}", t.into_inner())));
+        // (some have none that a wallet is sent)
+        for tx in b.vtx.first().into_iter().chain(b.vtx.last()) {
+            let id = TxFilter {
+                hash: tx.txid.clone(),
+                ..Default::default()
+            };
+            let t = w.get_transaction(id).await.unwrap().into_inner();
+            assert_eq!(t.height, h);
+            out.push((format!("transaction in {h}"), format!("{t:?}")));
+        }
+    }
+    let asked = out.iter().filter(|(k, _)| k.starts_with("transaction"));
+    assert!(asked.count() >= 20);
+    out.push(("blocks".into(), format!("{blocks:?}")));
+    for pool in 0..3 {
+        let arg = GetSubtreeRootsArg {
+            shielded_protocol: pool,
+            ..Default::default()
+        };
+        let r = w.get_subtree_roots(arg).await.unwrap();
+        let r: Vec<_> = r.into_inner().collect::<Result<_, _>>().await.unwrap();
+        out.push((format!("subtrees {pool}"), format!("{r:?}")));
+    }
+    let tip = w.get_latest_block(ChainSpec {}).await.unwrap();
+    out.push(("newest block".into(), format!("{:?}", tip.into_inner())));
+    out
+}
+
+fn assert_same_answers(a: &[(String, String)], b: &[(String, String)]) {
+    assert_eq!(a.len(), b.len());
+    for (a, b) in a.iter().zip(b) {
+        assert!(a == b, "{} is not the same as {}", a.0, b.0);
+    }
+}
+
 /// The blocks from disk stop in the middle of a piece, with the next one already open: no peer
 /// has the block that checks the end of the epoch. Once one has it, the same proxy goes on from
 /// there and ends with what a proxy holds that was not stopped, without a block from upstream.
@@ -5729,7 +5786,7 @@ async fn blocks_from_disk_go_on_where_they_stopped() {
     let held: &'static HeldBack = Box::leak(Box::default());
     held.height.store(H0, SeqCst);
     let valve = no_blocks();
-    // with four peers a check that none of them can settle ends without a wait for another one
+    // the round asks all four peers, which are dropped, and then waits 30 s for another one
     let d2c = Some(d2.clone());
     let (mut w2, shared) =
         start_before_nu8_pieces(Mode::Limited, held, d2c, valve.clone(), 4, piece).await;
@@ -5762,16 +5819,18 @@ async fn blocks_from_disk_go_on_where_they_stopped() {
     assert!(std::fs::read(d2.join(&file)).unwrap() == good);
 
     held.height.store(0, SeqCst);
+    wait_state(&shared, "went on to the end", |v| {
+        v.checked_tip == Some(UP_TIP)
+    })
+    .await;
     wait_tip(&mut w2, UP_TIP).await;
     assert_same_blocks(&shared, &whole);
     assert_eq!(full_checked(&shared), full);
     assert_eq!(shared.v.read().unwrap().history_restores, (0, 0));
     assert_eq!(valve.cut.load(SeqCst), 0, "asked upstream for blocks");
     assert!(std::fs::read(d2.join(&file)).unwrap() == good);
-    assert_eq!(
-        range(&mut w2, H0, FULL_TO, vec![]).await.unwrap(),
-        range(&mut w1, H0, FULL_TO, vec![]).await.unwrap()
-    );
+    let (want, got) = tokio::join!(answers(&mut w1), answers(&mut w2));
+    assert_same_answers(&got, &want);
 
     // The trees and the history are right too: they are restored below blocks that were replaced,
     // and the check of the newest block holds for what is stored on them.
@@ -5786,6 +5845,8 @@ async fn blocks_from_disk_go_on_where_they_stopped() {
     assert_same_blocks(&shared, &whole);
     assert_eq!(shared.v.read().unwrap().history_restores, (1, 0));
     wait_file_equal(&d2.join(&file), &good).await;
+    wait_tip(&mut w2, UP_TIP).await;
+    assert_same_answers(&answers(&mut w2).await, &want);
 }
 
 /// A proxy that ended before its last witnesses were written does not count those blocks as

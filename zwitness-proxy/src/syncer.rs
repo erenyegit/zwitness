@@ -214,13 +214,24 @@ type Ahead = (
     thread::JoinHandle<VecDeque<CompactBlock>>,
 );
 
+fn open(blocks: &[Arc<PackedBlock>]) -> VecDeque<CompactBlock> {
+    blocks.iter().map(|b| b.open()).collect()
+}
+
 impl DiskBlocks {
     /// The first `n` blocks, packed and open. They stay here until [`Self::stored`]. Up to `then`
     /// blocks after them are opened meanwhile, for the next call.
     fn next(&mut self, n: usize, then: usize) -> (Vec<Arc<PackedBlock>>, VecDeque<CompactBlock>) {
-        fn open(blocks: &[Arc<PackedBlock>]) -> VecDeque<CompactBlock> {
-            blocks.iter().map(|b| b.open()).collect()
-        }
+        self.next_with(n, then, open)
+    }
+
+    /// [`Self::next`], with what opens the blocks ahead.
+    fn next_with(
+        &mut self,
+        n: usize,
+        then: usize,
+        open_ahead: impl FnOnce(&[Arc<PackedBlock>]) -> VecDeque<CompactBlock> + Send + 'static,
+    ) -> (Vec<Arc<PackedBlock>>, VecDeque<CompactBlock>) {
         let packed: Vec<_> = self.blocks.iter().take(n).cloned().collect();
         let same = |a: &[Arc<PackedBlock>]| {
             a.len() == packed.len() && a.iter().zip(&packed).all(|(a, b)| Arc::ptr_eq(a, b))
@@ -232,7 +243,7 @@ impl DiskBlocks {
         let after: Vec<_> = self.blocks.iter().skip(n).take(then).cloned().collect();
         if !after.is_empty() {
             let a = after.clone();
-            self.ahead = Some((after, thread::spawn(move || open(&a))));
+            self.ahead = Some((after, thread::spawn(move || open_ahead(&a))));
         }
         (packed, opened)
     }
@@ -2123,5 +2134,62 @@ mod tests {
         assert!(disk.ahead.is_some());
         disk.clear();
         assert!(disk.blocks.is_empty() && disk.ahead.is_none());
+    }
+
+    /// A dropped queue holds none of its blocks, also not those opened ahead: at once if they
+    /// are ready. If their thread is still at work, it holds them until it is through.
+    #[test]
+    fn a_dropped_queue_gives_up_its_blocks() {
+        use super::{DiskBlocks, PackedBlock, open};
+        use zwitness_core::compact::CompactBlock;
+        // only so that a mistake cannot make the test wait forever
+        const LIMIT: Duration = Duration::from_secs(20);
+        let until = |what: &str, f: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + LIMIT;
+            while !f() {
+                assert!(std::time::Instant::now() < end, "never {what}");
+                thread::yield_now();
+            }
+        };
+        let all: Vec<Arc<PackedBlock>> = (0..9u64)
+            .map(|h| CompactBlock {
+                height: h,
+                hash: vec![h as u8; 32],
+                ..Default::default()
+            })
+            .map(|b| Arc::new(PackedBlock::new(&b).unwrap()))
+            .collect();
+        // how many hold each block, apart from `all`
+        let held = || -> Vec<usize> { all.iter().map(|b| Arc::strong_count(b) - 1).collect() };
+        for ready in [true, false] {
+            let mut disk = DiskBlocks {
+                blocks: all.iter().cloned().collect(),
+                ahead: None,
+            };
+            let (begins, began) = mpsc::channel();
+            let (go, may_go) = mpsc::channel();
+            drop(disk.next_with(3, 3, move |blocks| {
+                begins.send(blocks.len()).unwrap();
+                may_go.recv_timeout(LIMIT).expect("was let go");
+                open(blocks)
+            }));
+            // the thread has begun and waits: it, the queue and `ahead` hold the three
+            assert_eq!(began.recv_timeout(LIMIT), Ok(3));
+            assert_eq!(held(), [1, 1, 1, 3, 3, 3, 1, 1, 1]);
+            if ready {
+                go.send(()).unwrap();
+                until("opened", &|| disk.ahead.as_ref().unwrap().1.is_finished());
+                disk.clear();
+            } else {
+                disk.clear();
+                assert_eq!(held(), [0, 0, 0, 1, 1, 1, 0, 0, 0], "thread at work");
+                go.send(()).unwrap();
+                let gone = began.recv_timeout(LIMIT);
+                assert_eq!(gone, Err(mpsc::RecvTimeoutError::Disconnected));
+                until("given up", &|| held() == [0; 9]);
+            }
+            assert!(disk.blocks.is_empty());
+            assert_eq!(held(), [0; 9], "ready: {ready}");
+        }
     }
 }
