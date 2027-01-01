@@ -188,5 +188,86 @@ tree_roots.rs are those of tools/ at 1d2a459.
 What that review covered: the CI results of the last source, the changed tests, that the plan was committed before the run, the
 hashes, and the first part of the run. It did not check the whole pilot.
 
-RESULTS
-None yet. Until 24 hours are over and both comparisons are made, nothing here says that the run passed.
+RESULTS, 2027-01-01
+The run went to its end and met every limit above. Three answers, kept apart:
+  judge.py, fixed before the run              PASSED. Run again on the records: the same words
+  the two comparisons at the end              equal, both (final.sh: exit 0)
+  whole.py and heights.py, written during it  the whole run holds; the height rule held at every look, without the 5 s
+This shows that this program, with this one app and setting, came back by itself from these six events on this one day.
+It is no statement about other wallets, other days or wallets with funds.
+
+Began 2026-12-31 10:34:57 UTC (T0), ended 2027-01-01 10:34:57 UTC: 86,400 s. The comparisons took until 10:44:10. Program,
+plan, tools and the programs of the comparison had the same hashes afterwards. Nothing was changed on the way.
+
+The six events, UTC. "Noticed" is the first look at which /health says it. "Works" counts from the end of the cut or from the
+new start, "wallet" from then until it has the height served at that moment.
+      event                         began      lasted     noticed                        works      wallet
+  C1  server cut                    13:05:00     596.9 s  14.4 s  error                   13.0 s    7 s
+  R1  SIGTERM                       16:05:00      15.0 s   0.5 s  no answer              142.9 s    3 s
+  C2  all peers cut                 19:05:00     597.1 s   4.1 s  no_usable_peer          20.2 s    3 s
+  R2  SIGKILL                       22:05:00      15.0 s   1.0 s  no answer              150.7 s    9 s
+  C3  both cut                      01:05:00   1,797.4 s  15.8 s  error                   16.2 s    3 s
+                                                           3.8 s  no_usable_peer
+                                                         590.9 s  header_tip_unchanged
+  R3  SIGTERM                       04:05:00     600.4 s   0.9 s  no answer               79.3 s    8 s
+Each began about 3 s after its time in the plan, because of the two looks before it, and the cuts ended on time. So they
+lasted 3 s less than planned. C2 was too short for header_tip_unchanged, which needs more than 600 s.
+
+Each criterion
+  passed  each cut: it worked before, 1, 8 and 1 + 8 connections aborted, none left, none seen from zwitness a second later
+  passed  C1, C3 error within 120 s; C2, C3 no_usable_peer within 120 s; C3 header_tip_unchanged within 720 s
+  passed  a served height was reported all through each cut
+  passed  restarts: three new processes read 191,784, 192,655 and 193,527 blocks from the same directory
+  passed  works again within 300 s after a cut, 600 s after a start; the wallet within 600 s more
+          "Without a click" rests on the scripts, which send none, and on the app being one process all the time. Nobody
+          recorded that the hidden screen got no input
+  passed  the wallet's height never went back, 3,734,401 to 3,737,864; the served height neither
+  passed  the wallet never above what was served. The judge allows 5 s here, heights.py does not: 5,708 looks with a change, the
+          wallet read at each of them, never above. Between two looks, a second apart, nothing is known
+  passed  other times without "working": 156, 860 s in all, 1.0 % of the day, the longest 40 s (limit 300 s)
+  passed  memory, files, threads, stored data, logs: below
+  passed  records: 2,879 samples, the longest gap 31 s; no limit passed, the observer never silent
+  passed  both comparisons
+  failed or not decided: none
+
+What was behind the 156 spells: rounds that failed, 581 s, nearly all because the server's connection broke or
+stopped answering, and the server being three or more blocks behind the headers of the peers, 279 s. Most were over after one round.
+
+Resources, by life of the process. First and last: medians of 20 quiet samples, as the plan says.
+  life   hours   blocks   memory, MiB       highest   files      threads    data
+  1      5.0     683      1182 to 1185      1185      16 to 17   27 to 27   + 2.2 MB
+  2      5.5     774      1153 to 1156      1350      16 to 17   27 to 28   + 2.2 MB
+  3      5.5     768      1158 to 1163      1355      15 to 17   27 to 27   + 2.1 MB
+  4      5.8     832      1165 to 1168      1168      17 to 17   27 to 27   + 2.1 MB
+The highest values of 2 and 3 are from about two minutes after the start, while stored blocks are checked. With a sample every 30 s
+such a peak can also be missed, as perhaps in 4. Memory grew by 3.1 to 4.9 MiB in each life, 3.9 to 6.6 KB for each block. Whether it goes
+on like that, stops or is a small leak cannot be told from lives of six hours. No growth beyond the limits was
+seen; that is not a proof that there is no leak. Nothing was left over after the events.
+The app: 524 to 564 MiB, still rising slowly at the end, and 0.79 MB of log an hour. The relay: 26 to 31 MiB. The free disk went from 21.1 to
+18.1 GB, but this run wrote 13 MB and the app 19 MB of log in that time; the rest came from other programs on the machine.
+
+Not planned, but seen
+- Three forks of one block, at 3,734,577, 3,736,374 and 3,737,602. The block that was replaced was each time the newest header,
+  and zwitness serves a block only when the next header is known, so no wallet had it. In the second one the server still sent the old
+  block: refused ("compact block hash differs from verified header"), one round failed, 16 s later it went on. The case of a
+  replaced block that had been served did not happen.
+- The server's connection went silent by itself again and again (35 log lines with KeepAliveTimedOut).
+- The app said "Synchronization Completed" 2,486 times, 8 of them while /health was not working. The wallet was then up to 4 blocks below
+  the header tip of zwitness. So its words do not mean that it is at the tip that zwitness knows. It never said that a sync had failed.
+
+The comparisons, made by final.sh (hash above) while zwitness still ran
+1. zkpair.py, exit 0. Both wallets at 3,737,884, block 0000000000d6ea830a8d80418b7d005cc97f5b619253bb27403d7fe38bb378af. All
+   16 headers that both have are equal, and so are accounts, addresses and heights. Settings differ, as the plan allows. The wallet
+   through zwitness has 2,513 headers and the direct one 31, because it was synced in small steps for a day, so this step
+   compares few blocks. Looked up afterwards, not part of the plan: 2,496 of the 2,513 are also in the direct wallet of 2, all equal.
+   No notes, so nothing is said about balances, notes or history.
+2. same_height.sh with wallet_gate.py, exit 0. Both wallets at 3,737,865. 194,461 block rows, none differs; 550 checkpoints in both for
+   each pool, none moved; the three roots equal at 3,543,696 and 3,737,865. The blocks of the day are among these rows.
+
+What these results do not rest on
+- day.sh's exit code and "run 0" (see above).
+- whole.py and heights.py were not fixed before the run. Their hashes are in commit f20f972, made 7 hours after T0.
+- The records stay on the machine: a fixed copy, with a list of hashes of all original files
+  (4993fb82f4f329399dd18649ef15b3cf847a6b5bbd6e55424aa47a42dab7c558). Wallet files and words are not published.
+- Peers were chosen more kindly than zwitness would by itself. autosync was 1, not the app's 30. A peer that stays connected and
+  does not answer was not tried: PILOT-SILENT.txt has a plan for that.

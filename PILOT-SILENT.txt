@@ -1,0 +1,50 @@
+PEERS THAT STAY CONNECTED AND DO NOT ANSWER: A SHORT PLAN
+
+Not begun. The numbers below are a proposal. They are fixed, with the hashes of the tools, before a run, and not changed after.
+The day in PILOT-DAY.txt cut connections. That is the easy case, because a closed connection is seen at once. It is no
+evidence for this one.
+
+QUESTION
+When peers keep their connections open but send nothing, does zwitness say so, go on serving what it has verified, and come
+back by itself, and does the wallet follow?
+
+TRIGGER
+The pilot's relay gets one more command: "silence". Connections stay open and no byte is passed on in either direction.
+It counts only if, a second later and at the end, the system still shows the connections of zwitness as established, and
+the relay has passed 0 bytes. This is a change to the pilot's tool, not to zwitness.
+  S1   the 8 connections that exist fall silent for 10 minutes; new ones work
+  S2   the same, and each new one is silent as well, for 15 minutes
+  S3   7 of 8 fall silent for 10 minutes, one goes on working; new ones work
+30 minutes without an event between them. About 2.5 hours in all, after a rehearsal with shorter times.
+
+WHAT THE SOURCE SAYS
+- Peers are asked for headers one after another. A silent one costs its timeout of 10 s and is then given up. Eight of them can
+  take 80 s and more, so "within one round" is no criterion here either.
+- no_usable_peer: no connected peer has answered within 300 s. If none answers, this is a bound: 300 s after the
+  last answer, whatever the rounds do. It can come much earlier, when all have been given up.
+- header_tip_unchanged: more than 600 s after the end of the header sync that brought the last new one. A sync that was under way when
+  the silence began can take its timeouts first, so there is no exact bound from the begin of the silence.
+- A round without new headers does not fail, so "error" is not expected from silent peers alone.
+- A wallet that asks for a block whose full-block check is still open waits for peers and can get UNAVAILABLE.
+
+MEASURED, each from the begin or the end of the silence
+  until no_usable_peer and header_tip_unchanged; until the first and the last silent connection is given up; until a new peer has
+  answered; until "working"; until the wallet has the height served then
+  each second: state, reasons, heights, peers connected and usable, the wallet's height, what the app says
+  every 30 s: memory, files, threads
+
+PASSES IF ALL OF THIS HOLDS
+  trigger     as above: connections established, 0 bytes passed
+  S2          no_usable_peer at most 302 s after the begin (the bound and two looks),
+              header_tip_unchanged at most 720 s after it
+  S1, S3      if no_usable_peer comes, it goes again by itself; working again at most 300 s after the begin in S3, 600 s in S1
+  all         a served height is reported all the time; neither height goes back; the wallet is never above the served height, without
+              a tolerance: where the records cannot tell, the answer is "not decided"
+  after S2    "working" at most 300 s after the silence ends, the wallet at most 600 s later, without a click
+  resources   10 minutes after each event at most 10 files and 5 threads more than before it
+  records     as in PILOT-DAY.txt; the overall answer comes from the parts, not from the exit code of a script
+FAILS if one of these does not hold. A record that is missing gives no answer, which is no success.
+
+302 s follows from the source, the other limits are choices. If a fault shows up, the next step is a test with fake peers that
+repeats it, and then the smallest fix.
+Not part of it: a silent server (its limits are others: 60 s without a byte, 600 s in all), funds, new features.
