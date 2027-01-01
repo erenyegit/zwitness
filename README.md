@@ -119,7 +119,13 @@ some wallets round it down, see [SCOPE.txt](SCOPE.txt).
   app one account restored from words ([PILOT.txt](PILOT.txt)).
 - **One day with one app.** With an empty wallet in Zkool v6.42.0, on one machine, zwitness came back by
   itself from three cut connections and three restarts within 24 hours ([PILOT-DAY.txt](PILOT-DAY.txt)). The app
-  was set to sync at every block. Peers that stay connected and do not answer were not part of it.
+  was set to sync at every block.
+- **Peers that stay connected and do not answer.** In one run of two and a half hours, with the same app
+  and an empty wallet, zwitness gave up such peers, said that it had none, and came back by itself when
+  others could be reached ([PILOT-SILENT.txt](PILOT-SILENT.txt)). While no peer answered for 15 minutes, the
+  wallet stood still, 2 blocks below the height it was told. A relay looked for the peers in both runs,
+  more kindly than zwitness does by itself. Peers that answer slowly or wrongly, and a silent
+  server, were not tried.
 
 See [SCOPE.txt](SCOPE.txt) and [LIMITS.txt](LIMITS.txt) for the full picture.
 
@@ -196,7 +202,7 @@ An arrow means "depends on". `tools/` holds scripts that compare two test wallet
 | [ROADMAP.txt](ROADMAP.txt) | what is planned, and what is not |
 | [PILOT.txt](PILOT.txt) | first trial with a wallet app, and the steps still open |
 | [PILOT-DAY.txt](PILOT-DAY.txt) | 24 hours with one wallet app and no funds: the plan, made before, and the results |
-| [PILOT-SILENT.txt](PILOT-SILENT.txt) | peers that stay connected and do not answer: the plan, fixed before the run; no results yet |
+| [PILOT-SILENT.txt](PILOT-SILENT.txt) | peers that stay connected and do not answer: the plan, fixed before the run, and the results |
 | [PRIOR-WORK.txt](PRIOR-WORK.txt) | related projects and how this one differs |
 | [THIRD-PARTY.txt](THIRD-PARTY.txt) | third-party material and test data |
 | [MANIFEST.sha256](MANIFEST.sha256) | SHA-256 of every other file |
