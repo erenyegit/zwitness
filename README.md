@@ -196,7 +196,7 @@ An arrow means "depends on". `tools/` holds scripts that compare two test wallet
 | [ROADMAP.txt](ROADMAP.txt) | what is planned, and what is not |
 | [PILOT.txt](PILOT.txt) | first trial with a wallet app, and the steps still open |
 | [PILOT-DAY.txt](PILOT-DAY.txt) | 24 hours with one wallet app and no funds: the plan, made before, and the results |
-| [PILOT-SILENT.txt](PILOT-SILENT.txt) | plan for peers that stay connected and do not answer; not begun |
+| [PILOT-SILENT.txt](PILOT-SILENT.txt) | peers that stay connected and do not answer: the plan, fixed before the run; no results yet |
 | [PRIOR-WORK.txt](PRIOR-WORK.txt) | related projects and how this one differs |
 | [THIRD-PARTY.txt](THIRD-PARTY.txt) | third-party material and test data |
 | [MANIFEST.sha256](MANIFEST.sha256) | SHA-256 of every other file |
