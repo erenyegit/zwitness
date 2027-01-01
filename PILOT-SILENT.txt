@@ -1,50 +1,97 @@
 PEERS THAT STAY CONNECTED AND DO NOT ANSWER: A SHORT PLAN
 
-Not begun. The numbers below are a proposal. They are fixed, with the hashes of the tools, before a run, and not changed after.
-The day in PILOT-DAY.txt cut connections. That is the easy case, because a closed connection is seen at once. It is no
-evidence for this one.
+Not begun. The numbers are a proposal. They are fixed, with the hashes of the program and of all tools, before a run, and not
+changed after. The day in PILOT-DAY.txt cut connections. That is the easy case, because a closed connection is seen at once. It is
+no evidence for this one.
 
 QUESTION
 When peers keep their connections open but send nothing, does zwitness say so, go on serving what it has verified, and come
 back by itself, and does the wallet follow?
 
-TRIGGER
-The pilot's relay gets one more command: "silence". Connections stay open and no byte is passed on in either direction.
-It counts only if, a second later and at the end, the system still shows the connections of zwitness as established, and
-the relay has passed 0 bytes. This is a change to the pilot's tool, not to zwitness.
-  S1   the 8 connections that exist fall silent for 10 minutes; new ones work
-  S2   the same, and each new one is silent as well, for 15 minutes
-  S3   7 of 8 fall silent for 10 minutes, one goes on working; new ones work
-30 minutes without an event between them. About 2.5 hours in all, after a rehearsal with shorter times.
+WHAT SILENCE IS
+zwitness reaches its 8 peers through the relay of PILOT-DAY.txt, which gets one more command. This changes a tool of the pilot, not
+zwitness. A connection that is made silent
+- was open before, with bytes in both directions. It is known by a number, the relay's port and the port of zwitness's end
+- stays open at the relay. What zwitness sends is read, counted and dropped; zwitness gets nothing more, not even a close
+- is no longer joined to the real peer: the relay ends that other half itself, at once, and writes it down. So a real
+  peer that hangs up during the silence cannot turn it into a cut
+- never speaks again. Nothing is kept for later: a stream with a hole in it would be garbage, not a peer that came back. It ends
+  when zwitness closes it, or stays silent
+A new connection is either passed on to a real peer as always, or silent from its first byte: the relay accepts it, reads zwitness's
+"version" and answers nothing. TCP is then connected and the handshake is not finished, so zwitness never counts it as a connected peer.
+A connection that the relay had accepted and not yet joined to a real peer when the silence begins counts as a new one.
 
-WHAT THE SOURCE SAYS
-- Peers are asked for headers one after another. A silent one costs its timeout of 10 s and is then given up. Eight of them can
-  take 80 s and more, so "within one round" is no criterion here either.
-- no_usable_peer: no connected peer has answered within 300 s. If none answers, this is a bound: 300 s after the
-  last answer, whatever the rounds do. It can come much earlier, when all have been given up.
-- header_tip_unchanged: more than 600 s after the end of the header sync that brought the last new one. A sync that was under way when
-  the silence began can take its timeouts first, so there is no exact bound from the begin of the silence.
-- A round without new headers does not fail, so "error" is not expected from silent peers alone.
+  S1   the 8 connections that exist fall silent; new ones are passed on. Looked at for 10 minutes
+  S2   the 8 fall silent, and each new one is silent as well, for 15 minutes. Then new ones are passed on again
+  S3   7 of the 8 fall silent, one goes on; new ones are passed on. Looked at for 10 minutes
+At least 30 minutes between them, about 2.5 hours in all, after a rehearsal with shorter times.
+
+WAS IT REALLY SILENT. If one of these does not hold, the event gives no answer. That is no success, and no fault of zwitness either.
+- before: /health says "working" twice, 2.5 s apart, with 8 peers connected and 8 usable, and the relay has 8 joined connections
+- the silent ones are written down by number, 8 or 7, and in S3 the one that goes on
+- as long as a silent one is open: 0 bytes to zwitness by the relay's own count, and the system's count of bytes received on
+  zwitness's end of it does not move, looked at once a second
+- on at least one of them zwitness sent something afterwards: it asked, and got no answer
+- who ended it: the relay never closes a silent one, so an end is zwitness's. It is the expected outcome of its timeout, measured and not
+  taken as a missing trigger. The time is the relay's; the reason is taken from zwitness's log where it has a line for that port,
+  otherwise it is "not in the log". If the relay or its process ended it, the event does not count
+- S2: at least one new connection came during the silence; each got 0 bytes and led to no real peer
+- S1, S3: bytes of new connections, and in S3 of the one that goes on, are counted apart. 0 bytes is asked of the silent ones only
+
+FOUR KINDS OF TIME, not to be mixed up
+  limits of the protocol code   10 s for an answer, 10 s to connect and 10 s more for the handshake (peer_timeout)
+  limits of the report          no_usable_peer: no connected peer answered a question for headers for more than 300 s.
+                                header_tip_unchanged: the tip has been the same for more than 600 s
+  looking                       a round begins 15 s after the last one ended; the observer looks once a second, and one look can
+                                take some seconds
+  budgets                       everything else below: chosen, not derived
+
+WHAT THE SOURCE SAYS (1d2a459; the program code on main is the same)
+- An idle silent connection is not noticed by itself. It is when somebody asks. In each round every connected peer is asked for
+  headers, one after another, so a silent one costs 10 s and is given up, eight of them about 80 s. Full-block checks for a wallet ask
+  too, several at once, and give up the same way.
+- New connections are looked for when a round begins and fewer than 8 are connected. All are tried at once. When all are
+  silent the search takes 10 s, or up to 20 s if connecting is slow too, and then the round waits 10 s more for somebody to ask.
+- no_usable_peer comes when the last peer has been given up, or 300 s after the last answer, whichever is first. The
+  second does not depend on rounds.
+- The time of the header tip is set when a header sync ends, not when the header came. A sync under way when the silence begins can
+  go through all its timeouts first, about 100 s. So 600 s after the begin is not a bound.
+- A round without new headers does not fail. But if a new block waits for its commitment check when the peers fall silent, the
+  check finds nobody and the round fails: "error" with no_peer. Both are possible here and neither counts against it. With nobody
+  connected and no search under way this check does not wait.
+- The check of the very first block still can: up to 30 s for a peer although nobody is connected (left like that on purpose). It
+  runs after a start, or if the sync has to begin anew, until the first blocks are checked. No event here restarts zwitness, so it should
+  play no part in them. It can make the time before T0 longer, and if zwitness did begin anew in an event, each round could take 30 s
+  more. The log would show that, and it has to be looked for before a slow return is explained.
 - A wallet that asks for a block whose full-block check is still open waits for peers and can get UNAVAILABLE.
 
 MEASURED, each from the begin or the end of the silence
-  until no_usable_peer and header_tip_unchanged; until the first and the last silent connection is given up; until a new peer has
-  answered; until "working"; until the wallet has the height served then
-  each second: state, reasons, heights, peers connected and usable, the wallet's height, what the app says
+  until each silent connection is given up; until no_usable_peer and header_tip_unchanged; until the first new peer is usable;
+  until "working"; until the wallet has the height served then
+  each second: the wallet's height, and after it state, reasons, heights, peers connected and usable; zwitness's connections as the
+  system shows them; new lines of zwitness's log; what the app says
   every 30 s: memory, files, threads
 
 PASSES IF ALL OF THIS HOLDS
-  trigger     as above: connections established, 0 bytes passed
-  S2          no_usable_peer at most 302 s after the begin (the bound and two looks),
-              header_tip_unchanged at most 720 s after it
-  S1, S3      if no_usable_peer comes, it goes again by itself; working again at most 300 s after the begin in S3, 600 s in S1
-  all         a served height is reported all the time; neither height goes back; the wallet is never above the served height, without
-              a tolerance: where the records cannot tell, the answer is "not decided"
-  after S2    "working" at most 300 s after the silence ends, the wallet at most 600 s later, without a click
+  S1, S3      every silent connection given up at most 300 s after the begin                          (budget)
+  S1          "working", with every silent one given up, at most 600 s after the begin                (budget)
+  S3          the same at most 300 s after it (budget), and never no_usable_peer while the one that goes on is connected. If that
+              one ends before the silent ones are given up, this part gives no answer
+  S2          no_usable_peer at most 305 s after the begin: 300 s is the limit of the report, 5 s a budget for an answer
+              that was just being checked and for the look. Then all the time until the silence ends
+              header_tip_unchanged at most 720 s after the begin: 600 s is the limit of the report, 120 s a budget for a sync that was
+              under way. No new header tip later than 120 s after the begin
+              after the silence: "working" at most 300 s later                                         (budget)
+  each        the wallet has the height served when it works again at most 600 s later                (budget)
+  all the time  a served height is reported. Neither height goes back. The wallet is never above the served height, without a
+              tolerance: the wallet is read first and /health after it, so a higher wallet cannot be explained by the order
+  otherwise   no time without "working" longer than 300 s outside the events
   resources   10 minutes after each event at most 10 files and 5 threads more than before it
-  records     as in PILOT-DAY.txt; the overall answer comes from the parts, not from the exit code of a script
-FAILS if one of these does not hold. A record that is missing gives no answer, which is no success.
+  the end     the two comparisons of PILOT-DAY.txt are equal
+  records     samples at most 90 s apart, looks at most 10 s apart, no limit passed
+One program puts the parts together. It ends with 0 only if all hold, 1 if one fails, 2 if nothing fails and a record or a trigger is
+missing. Before the run it has to refuse made-up records with one fault each, one without any silence among them.
 
-302 s follows from the source, the other limits are choices. If a fault shows up, the next step is a test with fake peers that
-repeats it, and then the smallest fix.
-Not part of it: a silent server (its limits are others: 60 s without a byte, 600 s in all), funds, new features.
+If a fault of zwitness shows up, the next step is a test with fake peers that repeats it, and then the smallest fix.
+Not part of it: peers that answer slowly or wrongly, a handshake that is finished and then falls silent at once, a silent server (its
+limits are others: 60 s without a byte, 600 s in all), funds, new features. Nobody clicks during the run, but input is not recorded.

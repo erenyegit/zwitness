@@ -189,10 +189,13 @@ What that review covered: the CI results of the last source, the changed tests, 
 hashes, and the first part of the run. It did not check the whole pilot.
 
 RESULTS, 2027-01-01
-The run went to its end and met every limit above. Three answers, kept apart:
-  judge.py, fixed before the run              PASSED. Run again on the records: the same words
-  the two comparisons at the end              equal, both (final.sh: exit 0)
-  whole.py and heights.py, written during it  the whole run holds; the height rule held at every look, without the 5 s
+The run went to its end and met every limit above, as far as there are records. What was fixed or written when, kept apart:
+  before the run   the plan, and judge.py                PASSED. Run again on the records: the same words
+                   the two comparisons at the end        equal, both (final.sh: exit 0)
+  during the run   whole.py and heights.py               the whole run holds; the height rule held at every recorded
+                                                         look, without the 5 s
+  after the run    the figures on resources, and the checks under "After the run" at the end
+The program that ran is the one of 1d2a459. Later commits on main are not what was tried here.
 This shows that this program, with this one app and setting, came back by itself from these six events on this one day.
 It is no statement about other wallets, other days or wallets with funds.
 
@@ -219,16 +222,17 @@ Each criterion
   passed  a served height was reported all through each cut
   passed  restarts: three new processes read 191,784, 192,655 and 193,527 blocks from the same directory
   passed  works again within 300 s after a cut, 600 s after a start; the wallet within 600 s more
-          "Without a click" rests on the scripts, which send none, and on the app being one process all the time. Nobody
-          recorded that the hidden screen got no input
   passed  the wallet's height never went back, 3,734,401 to 3,737,864; the served height neither
-  passed  the wallet never above what was served. The judge allows 5 s here, heights.py does not: 5,708 looks with a change, the
-          wallet read at each of them, never above. Between two looks, a second apart, nothing is known
+  passed  the wallet never above what was served, at the recorded looks. The judge allows 5 s here, heights.py does not: 5,708 looks
+          with a change, the wallet read at each of them, never above. This is about those looks only: between two looks, a second
+          apart, nothing is known
   passed  other times without "working": 156, 860 s in all, 1.0 % of the day, the longest 40 s (limit 300 s)
   passed  memory, files, threads, stored data, logs: below
   passed  records: 2,879 samples, the longest gap 31 s; no limit passed, the observer never silent
   passed  both comparisons
-  failed or not decided: none
+  failed: none
+  no record: that nobody clicked. The plan says so, the scripts send no click and no key, and the app was one process all the
+          time, but input to the hidden screen was not recorded. So "without a click" is how it was done, not something shown
 
 What was behind the 156 spells: rounds that failed, 581 s, nearly all because the server's connection broke or
 stopped answering, and the server being three or more blocks behind the headers of the peers, 279 s. Most were over after one round.
@@ -268,6 +272,34 @@ What these results do not rest on
 - day.sh's exit code and "run 0" (see above).
 - whole.py and heights.py were not fixed before the run. Their hashes are in commit f20f972, made 7 hours after T0.
 - The records stay on the machine: a fixed copy, with a list of hashes of all original files
-  (4993fb82f4f329399dd18649ef15b3cf847a6b5bbd6e55424aa47a42dab7c558). Wallet files and words are not published.
+  (see the end). Wallet files and words are not published.
 - Peers were chosen more kindly than zwitness would by itself. autosync was 1, not the app's 30. A peer that stays connected and
   does not answer was not tried: PILOT-SILENT.txt has a plan for that.
+
+AFTER THE RUN, 2027-01-01
+An outside review (Codex) looked at the finished records, later than the one above and apart from it. It reported:
+- whole.py and heights.py give the same answers again, and the 24 files of the fixed copy have the hashes of their list
+- in the two zcash-devtool wallets of comparison 2 all 194,461 block rows are equal in every column
+- the times of coming back, the other times without "working" and the growth of the resources, computed anew from the raw records,
+  are those given here
+- apart from the run: at 18d1bd0, which changes a test and no program code, 219 tests pass from a clean clone with Rust 1.91.0, none
+  fails, one measurement is left out
+This holds for those records and that commit, not for another one, and not for anything that was not tried. It is no security audit.
+
+Where the evidence is. Not in this repository, because the logs name the trial wallet's address and the peers. On the machine
+of the run, under ~/research:
+  zwitness-pilot/                  the program, the plan as day.json and the tools; frozen.txt has their hashes from before the run
+  zwitness-pilot/runs/day1/        the original records
+  zwitness-after/records/          a fixed copy of 24 files: events, looks, samples, logs, verdicts, comparisons. No wallet file
+  zwitness-after/records.sha256    their hashes   b4a232114b7c7c84e3620e71eb8bea9d2deab139d4b9ce055ffa9372ba7c5479
+  zwitness-after/originals.sha256  of 48 originals, wallet files among them, by hash only
+                                                  4993fb82f4f329399dd18649ef15b3cf847a6b5bbd6e55424aa47a42dab7c558
+  zwitness-after/trends.py         the table of resources, written after the run
+                                                  f41bfcde05f4bbb4a0c6777d095a223f2b76a1efc2be7410eceb19ae36f989e9
+To look again, without changing anything, in ~/research/zwitness-after; each ends with 0 if it holds:
+  sha256sum -c records.sha256
+  (cd ../zwitness-pilot && sha256sum -c frozen.txt && sha256sum -c ../zwitness-after/originals.sha256)
+  python3 -I ../zwitness-pilot/judge.py ../zwitness-pilot/runs/day1
+  python3 -I heights.py ../zwitness-pilot/runs/day1
+  python3 -I whole.py ../zwitness-pilot day1 fixed.json
+Somebody without access to that machine can check the plan, its date and the hashes here, but not the records.
