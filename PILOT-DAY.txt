@@ -257,7 +257,10 @@ Not planned, but seen
   replaced block that had been served did not happen.
 - The server's connection went silent by itself again and again (35 log lines with KeepAliveTimedOut).
 - The app said "Synchronization Completed" 2,486 times, 8 of them while /health was not working. The wallet was then up to 4 blocks below
-  the header tip of zwitness. So its words do not mean that it is at the tip that zwitness knows. It never said that a sync had failed.
+  the header tip of zwitness. So its words do not mean that it is at the tip that zwitness knows.
+- Three syncs were broken off: "Auto sync interrupted" in the app's log on 2026-12-31 at 12:46:14 and 15:40:15 ("transport error"), and at
+  13:05:05, 5 s after the cut C1 began. The observer's own count says 0. It is wrong, because it looked for other words. [Corrected, see
+  AFTER THE RUN]
 
 The comparisons, made by final.sh (hash above) while zwitness still ran
 1. zkpair.py, exit 0. Both wallets at 3,737,884, block 0000000000d6ea830a8d80418b7d005cc97f5b619253bb27403d7fe38bb378af. All
@@ -277,9 +280,9 @@ What these results do not rest on
   does not answer was not tried: PILOT-SILENT.txt has a plan for that.
 
 AFTER THE RUN, 2027-01-01
-A correction, made after the run of PILOT-SILENT.txt. Above it says that the app never said that a sync had failed. That is wrong. The observer
-looked for "AutoSync failed", but the app writes "Auto sync interrupted". Its log has this three times: on 2026-12-31 at 12:46:14 and 15:40:15
-("transport error"), and at 13:05:05, 5 s after the cut C1 began. 2,507 syncs were begun in all. No verdict rests on that sentence.
+A correction, made after the run of PILOT-SILENT.txt. Until then the results above said: "It never said that a sync had failed." That was wrong.
+The observer looked for "AutoSync failed", but the app writes "Auto sync interrupted" when a sync ends with an error. Its log has this three
+times, out of 2,507 syncs begun. The records are as they were; only the sentence was replaced. No verdict rests on that count.
 
 An outside review (Codex) looked at the finished records, later than the one above and apart from it. It reported:
 - whole.py and heights.py give the same answers again, and the 24 files of the fixed copy have the hashes of their list

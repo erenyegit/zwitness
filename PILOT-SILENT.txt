@@ -159,8 +159,12 @@ The run ends by itself if the free disk falls under 10 GB. 12.1 GB are free befo
 write too. If that happens the run gives no answer.
 
 RESULTS, 2027-01-01
+The run passed the plan. Apart from that it showed a limit for somebody who uses it: while no peer answered, the wallet could not get the
+newest blocks it had been told of, and stood still for 933 s. Three parts, kept apart: A, B and C.
+
+A. THE LIMITS FIXED BEFORE THE RUN: PASSED
 The run went to its end, the three events took place, and every limit above was met. The judge ended with 0, and so did each of the two
-comparisons. It also showed a limit that the plan had no number for: in S2 the wallet stood still, see "What the wallet did in S2".
+comparisons.
 
   run1     plan committed 17:08:47 UTC, begun 17:08:51, T0 17:09:59, the end 19:35:34: 8,734 s after T0, 8,700 planned
   exits    run.py 0, final.sh 0 (Zkool 0, zcash-devtool 0), judge.py 0
@@ -194,28 +198,8 @@ S3  Number 424 went on. It was 30 minutes old and carried data all through the e
     at the end, more at 360 looks, 5 of them while silent ones were still open. It was still open at the end.
 Eight of the 23 silent connections have no line in zwitness's log when they end (5 in S2, 3 in S3). The relay shows that zwitness closed them.
 
-What the wallet did in S2
-At the begin 3,738,951 was served and the wallet had 3,738,949. The app asked for a block in the same second. The check of that block against
-a full block then asked the silent peers one after another, 10 s each. This is read from the relay's log: five of them got 61 bytes, as
-long as a request for one block, and were closed after 11, 21, 32, 42 and 52 s. After 60 s without data the app gave up by itself
-("Auto sync interrupted", DEADLINE_EXCEEDED in GetBlock). By the source of a version close to it, the app begins again only when the
-height it is told changes, and it did not change. So the wallet stayed 2 blocks below the served height until 8 s after zwitness
-worked again, 933 s after the begin.
-- The served height does not say that a wallet can get that block now. Here it could not.
-- That zwitness goes on serving what it has verified is shown for the height only. The app's log has no request for an older,
-  checked block in that time.
-- In S3 the same happened with three silent peers. The fourth answered, and the wallet had its block after 35 s.
-- No limit of the plan was passed, and LIMITS.txt says that a request can take long. So it does not count as a failure here. Whether zwitness
-  should answer sooner when nobody is connected is a question of its own.
-
 Other times without "working": 19, 142 s in all, 1.6 % of the time, the longest 41 s. Behind them are five rounds that failed because the
 server's connection stopped answering (KeepAliveTimedOut), and the server being behind the headers of the peers.
-
-A change on the machine during the run. At 18:34:42 to 18:34:44 UTC, between S2 and S3, three old build folders of zwitness were deleted
-with the owner's consent. Free disk 11.5 GB before, 21.2 GB after. They were not used by the run, and no file of the run was touched. 16 s later
-began the longest of the other times, 41 s, with a failed round. The same kind of failure came four times more, once before
-the deletion, and 35 lines of it are in the log of the day's run. So a connection is not shown, and not excluded either. S1 and S2 were over;
-the 5 minutes of samples judged after S2 (18:35:35 to 18:40:35) begin 51 s after it.
 
 Resources. Medians of the first and the last quarter, without the first 10 minutes: memory 1,248 and 1,249 MiB, highest 1,250; the app 507 and
 513 MiB; the relay 29 and 30 MiB. 582 MB in the run's folder, nearly all from the start data. No growth beyond the limits was
@@ -230,17 +214,54 @@ The comparisons, made by final.sh while zwitness still ran
    in both for each pool, none moved; the three roots present and equal at 3,543,696 and 3,739,162. Before, they were at 3,731,090
    and 3,731,095, so the blocks of the run are among the new rows.
 
+B. WHAT THE RUN SHOWED BESIDES: A LIMIT IN USE
+The plan asks how soon the wallet follows once zwitness works again. It asks nothing about the time before that, so the verdict of A says nothing
+about it either. This is what was seen in S2, in seconds after its begin:
+      0        all 8 peers were made silent on purpose, and new ones too, until 897.5. The wallet had 3,738,949, and 3,738,951 was served
+      0        in the same second the app asked for a block, and the check of that block against a full block needed a peer
+  11 to 52     it asked the silent peers one after another, 10 s each. This is read from the relay's log: five of them got 61 bytes, as
+               long as a request for one block, and were closed after 11, 21, 32, 42 and 52 s
+     61        the app ended its request after 60 s without data: "Auto sync interrupted", DEADLINE_EXCEEDED in GetBlock
+  61 to 930    no other attempt of the app. Its log has none
+    897.5      the silence ended: new connections were passed on again
+    917        four peers usable
+    925        a new height served, 3,738,986, and /health says "working"
+    930        the app began its next sync, the first one after the new height
+    933        the wallet had 3,738,986
+So of the 933 s, 897.5 belong to the silence that the test made, and 36 to coming back.
+- The served height does not say that a wallet can get that block now. Here it could not, for a quarter of an hour.
+- The app was told 3,738,951 all the time. Nothing in its log says that it knew why it could not have it.
+- That zwitness goes on serving what it has verified is shown for the height only. The app's log has no request for an older,
+  checked block in that time.
+- Why the app did not try again: by the source tagged v6.42.0 it asks for the height every 10 s, and a height that has not changed
+  begins nothing. A sync that an error ends is left to "the next schedule", which is the next new height. This fits the log. The AppImage
+  used has the SHA-256 that the project gives for its v6.42.0 release, but that it was built from exactly this source was not checked, so this is
+  the likely reason and not a proven one.
+- In S3 three silent peers were asked first. The fourth one answered, and the wallet had its block after 35 s.
+LIMITS.txt says that a request can take long. Whether zwitness should answer sooner when nobody is connected is not decided here. It would be a
+change of its own, with its own requirement and tests.
+
+C. THE TOOLS: WHAT THEY MISSED, AND WHAT WAS LOOKED AT LATER
 Mistakes in the tools, found in the records after the run. The tools were not changed.
 - The observer counts syncs that failed by the words "AutoSync failed". The app writes "Auto sync interrupted". So "failed syncs 0" in the judge's
   words is wrong: it was 1. The judge prints that number and does not judge by it. The day's run has the same mistake, see PILOT-DAY.txt.
-- The wallet is judged by the height served when zwitness works again, not by how long it stood still before. So the 933 s in S2 are no part of
+- The wallet is judged by the height served when zwitness works again, not by how long it stood still before. So the 933 s of B are no part of
   the verdict.
 
 What was looked at later. audit.py reads the records by its own rules and gives no verdict. It was first used at 18:39 UTC, during the run and before
 S3, and changed at 19:10 UTC so that new connections still open are counted. It gives the times and counts above. After the end the
 fixed judge was run again on the originals and on the copy: exit 0 and the same words each time. wallet_gate.py was run again on the two
-final wallets: exit 0. An outside review (Codex) read the records of S1 and S2 while the run was going on. Nobody else has reviewed the
-finished run yet.
+final wallets: exit 0.
+An outside review (Codex) read the records of S1 and S2 while the run was going on, and the finished records at 3831418. It reported: the judge run
+again on the fixed copy, PASSED, exit 0; the hashes of the 37 copies and 61 originals hold; 8,734.33 s in all and 933.33 s without progress of the
+wallet in S2; the records of the seven silent connections of S3 agree with each other; 195,758 block rows of the two last wallets equal in every
+column; one sync broken off in this run, three in the day's run. This holds for those records, and not for anything that was not tried.
+
+A change on the machine during the run. At 18:34:42 to 18:34:44 UTC, between S2 and S3, three old build folders of zwitness were deleted
+with the owner's consent. Free disk 11.5 GB before, 21.2 GB after. They were not used by the run, and no file of the run was touched. 16 s later
+began the longest of the other times, 41 s, with a failed round. The same kind of failure came four times more, once before
+the deletion, and 35 lines of it are in the log of the day's run. So a connection is not shown, and not excluded either. S1 and S2 were over;
+the 5 minutes of samples judged after S2 (18:35:35 to 18:40:35) begin 51 s after it.
 
 Not shown by this run: peers that answer slowly or wrongly, a server that stays silent, a handshake that is finished and then falls
 silent at once, a wallet with funds or notes, another app, the app's own autosync of 30, zwitness's own choice of peers. The relay looked for peers:
