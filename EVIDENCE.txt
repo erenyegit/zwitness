@@ -509,6 +509,25 @@ none is when the peers are free again. No fault was found in the program, and no
 Both tests passed 60 times in a row on each compiler with other programs at work, and
 four times with all other tests on two cores.
 
+The same mistake in another test [tests, 2027-01-01]
+The CI run 53010469639 failed with 1.91.0, on a commit that changed only documents, in
+a_check_that_is_no_longer_wanted_asks_for_no_more_blocks: 1 request to the peer where 2 were wanted. The same source had
+passed before. It was not run again to get a green result.
+The test ended the check as soon as the peer had read the first request, and took for granted that the second one, sent
+right after it, was out by then. The program asks before each request whether it is still wanted, so a check that is ended
+between the two sends one. That is right; the test was wrong. The old test, with 1.97.1:
+  600 runs, 24 at a time on 12 threads      9 failed, the same line and numbers
+  50 ms of waiting before the second look   failed, the same line and numbers
+  50 ms after that look (a wrong first try) passed
+At what moment the check was ended in the CI run is not in its log.
+Now the peer reads both requests, tells the test, and answers only after the check was ended. The order does not depend on a
+time any more, and each wait has a limit. Nothing in the program was changed. The new test, with 1.97.1:
+  600 runs, 24 at a time                    none failed
+  the same 50 ms, in both places            passed
+  an ended check goes on asking             fails: 3 requests, 2 wanted
+  the peer is given up when it is ended     fails: 0 connected, 1 wanted
+All tests of zwitness-proxy passed on 1.97.1 and 1.91.0.
+
 The first question for headers [recorded data, and four short looks at mainnet]
 In e59c448 a round asked nobody before every connection attempt of its search had ended, so one silent
 address held back all the others for the 10 s timeout. Now the first peer that has connected is asked at
