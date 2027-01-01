@@ -23,8 +23,9 @@ WHAT RUNS
                same on main at 6eb2718. Command: zwitness --data-dir RUN/data --health 127.0.0.1:9068
                --data-dir is needed to keep anything on disk, --health to observe; both are off when nothing is given. Everything else as it comes:
                server https://zec.rocks:443, 127.0.0.1:9067, from NU7 (block 3,543,405), full-block check on, peers from the seeders
-  the app      Zkool v6.42.0, the unpacked AppImage of its release (SHA-256 begins fb2fa899), on a hidden screen. Empty wallet restored from twelve words,
-               last synced at 3,728,318, so its first sync is about 11,000 blocks. Only the server's address was set
+  the app      Zkool v6.42.0, the unpacked AppImage of its release (SHA-256 begins fb2fa899), on a hidden screen. An empty
+               wallet restored from twelve words, last synced at 3,728,318, so its first sync is about 11,000 blocks. Only the
+               server's address was set: first in the app, then for this port in a copy of its database
   the machine  the one of the runs before, with other programs on it that are not touched
 
 WHAT THE SOURCES SAY
