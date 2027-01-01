@@ -245,6 +245,22 @@ enum PeerKind {
     BreaksOff(&'static HeldBack),
     /// once `Gated` is armed, each block waits until the test lets it go
     Gated(&'static Gated),
+    /// answers the first two requests of a piece only when `BothSent` says so
+    Two(&'static BothSent),
+}
+
+/// The two requests that the proxy sends at once for a piece: whether the peer has read both, and
+/// whether the test lets it answer.
+#[derive(Debug, Default)]
+struct BothSent {
+    read: AtomicUsize,
+    answer: AtomicUsize,
+}
+
+impl PartialEq for BothSent {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
 }
 
 /// What peers were asked for, and which of those blocks they may send.
@@ -528,6 +544,20 @@ fn serve_peer(mut s: std::net::TcpStream, kind: PeerKind, getdata: Arc<AtomicUsi
                         return;
                     }
                     blocks_sent = 0; // of this piece
+                }
+                if let PeerKind::Two(t) = kind
+                    && inv.len() == codec::GETDATA_MAX_BLOCK_COUNT
+                    && t.read.load(SeqCst) == 0
+                {
+                    let Ok(Ok(second)) = read_message(&mut s) else {
+                        return;
+                    };
+                    assert_eq!(second.0, "getdata");
+                    early.push_back(second);
+                    t.read.store(2, SeqCst);
+                    if !reached(&t.answer, 1) {
+                        return;
+                    }
                 }
                 let mut missing = Vec::new();
                 for (_, hash) in inv {
@@ -2243,21 +2273,28 @@ async fn what_a_peer_sent_before_it_failed_is_not_asked_for_again() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_check_that_is_no_longer_wanted_asks_for_no_more_blocks() {
-    let (shared, counts) = synced_once(&[PeerKind::Slow(30)], 35).await;
+    // 35 blocks are three requests, and two of them are sent at once. The check is ended when the
+    // peer has read both and answered neither, so that only the third one can still be left out.
+    static SENT: BothSent = BothSent {
+        read: AtomicUsize::new(0),
+        answer: AtomicUsize::new(0),
+    };
+    let (shared, counts) = synced_once(&[PeerKind::Two(&SENT)], 35).await;
     let before = counts[0].load(SeqCst);
     let cancel = Arc::new(AtomicBool::new(false));
     let c = cancel.clone();
-    let check = check_again(&shared, 35, cancel);
-    let stop = async {
-        while counts[0].load(SeqCst) == before {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+    let stop = tokio::task::spawn_blocking(move || {
+        let both = reached(&SENT.read, 2);
         c.store(true, SeqCst);
-    };
-    let (r, ()) = tokio::join!(check, stop);
+        SENT.answer.store(1, SeqCst);
+        both
+    });
+    let r = check_again(&shared, 35, cancel).await;
+    assert!(stop.await.unwrap(), "two requests were never sent at once");
     assert!(r.is_ok(), "{r:?}");
-    // two getdata were sent at the start; the third one is for the last three blocks
+    // the third one is for the last three blocks
     assert_eq!(counts[0].load(SeqCst) - before, 2);
+    // the answers to both were read, so the connection is kept
     assert_eq!(shared.peers.connected(), 1);
 }
 
