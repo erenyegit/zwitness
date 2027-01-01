@@ -95,16 +95,15 @@ A2 Restore with a birthday in the       done with 3,580,000. With 3,685,000 and 
    verified range                       engine was run (EVIDENCE.txt)
 A3 Restore with an earlier birthday     open; passes with a clear error, no endless retry and no
                                         wrong "synced". The engine alone gives a clear error
-A4 Leave it open for an hour            open; passes if it follows new blocks and the log does not grow
-                                        without bound
+A4 Leave it open for an hour            done, a day: it followed, 0.79 MB of log an hour (PILOT-DAY.txt)
 A5 Stop zwitness during a sync,         done, see above
    start it again
-A6 Stop the server's connection         open; passes if the wallet shows the old height, /health says
-   (firewall rule for zwitness only)    error or lagging within a round, and both recover alone
+A6 Stop the server's connection         done by a relay, not a firewall: height kept, /health said error
+                                        after 14 and 16 s, both recovered alone (PILOT-DAY.txt)
 A7 Point zwitness at one peer that      open; passes if /health says no_usable_peer within five minutes
-   stops answering                      and blocks verified before are still served
-A8 A reorg                              open. Cannot be ordered on mainnet: watch for one, or use the
-                                        recorded blocks of the tests
+   stops answering                      and blocks verified before are still served. Plan: PILOT-SILENT.txt
+A8 A reorg                              three of one block seen (PILOT-DAY.txt); none had been served. Open:
+                                        one that replaces a served block, with the tests' recorded blocks
 A9 Every error zwitness can return      UNAVAILABLE: shown with its text and tried again. INVALID_ARGUMENT
                                         for a tu1 address: left out. UNIMPLEMENTED for the mempool: asked
                                         again. Open: DATA_LOSS, FAILED_PRECONDITION, OUT_OF_RANGE

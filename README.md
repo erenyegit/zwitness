@@ -116,7 +116,10 @@ some wallets round it down, see [SCOPE.txt](SCOPE.txt).
   as a public server.
 - **Not yet tested:** receiving, spending, balances and note trees with shielded notes. All
   wallets tried so far were empty: a view-only account in `zcash-devtool`, and in the Zkool
-  app one account restored from words, in a single trial ([PILOT.txt](PILOT.txt)).
+  app one account restored from words ([PILOT.txt](PILOT.txt)).
+- **One day with one app.** With an empty wallet in Zkool v6.42.0, on one machine, zwitness came back by
+  itself from three cut connections and three restarts within 24 hours ([PILOT-DAY.txt](PILOT-DAY.txt)). The app
+  was set to sync at every block. Peers that stay connected and do not answer were not part of it.
 
 See [SCOPE.txt](SCOPE.txt) and [LIMITS.txt](LIMITS.txt) for the full picture.
 
@@ -192,6 +195,8 @@ An arrow means "depends on". `tools/` holds scripts that compare two test wallet
 | [EVIDENCE.txt](EVIDENCE.txt) | test results and measurements |
 | [ROADMAP.txt](ROADMAP.txt) | what is planned, and what is not |
 | [PILOT.txt](PILOT.txt) | first trial with a wallet app, and the steps still open |
+| [PILOT-DAY.txt](PILOT-DAY.txt) | 24 hours with one wallet app and no funds: the plan, made before, and the results |
+| [PILOT-SILENT.txt](PILOT-SILENT.txt) | plan for peers that stay connected and do not answer; not begun |
 | [PRIOR-WORK.txt](PRIOR-WORK.txt) | related projects and how this one differs |
 | [THIRD-PARTY.txt](THIRD-PARTY.txt) | third-party material and test data |
 | [MANIFEST.sha256](MANIFEST.sha256) | SHA-256 of every other file |
