@@ -1,0 +1,244 @@
+TWELVE HOURS WITH NOTHING SET: A SHORT PLAN
+
+Written and committed before the run. Nothing below is changed once it has begun. If the program, a tool or a limit has to change, the
+run counts as invalid, its records stay, and the reason is written here. The results come into this file afterwards, under their own
+heading. A rehearsal of about an hour came before; what it changed is listed below.
+
+QUESTION
+Somebody starts zwitness with an empty data directory, sets its address in the wallet app, and leaves everything else as it is. Does
+zwitness find and keep peers by itself, and does the wallet follow in its own rhythm?
+
+This is one run of ordinary use. It is no comparison with the two runs before: several things differ at once, so a difference in the
+result cannot be put down to one of them.
+
+  before                                            now
+  a relay looked for peers and remembered the       no relay. zwitness asks the DNS seeders itself
+  ones that stayed
+  autosync 1: a sync at every block                 30, as the app comes
+  a prepared data directory                         none; the first start is part of the run
+  cuts, kills and silence made by us                none. Two ordinary restarts, otherwise what the network does by itself
+
+WHAT RUNS
+  zwitness     built from 1d2a459, SHA-256 5627ccef6cfee1d752cf19470a3f8bb78349d26f78111608abfa7da3915debd6. The program's sources are the
+               same on main at 6eb2718. Command: zwitness --data-dir RUN/data --health 127.0.0.1:9068
+               --data-dir is needed to keep anything on disk, --health to observe; both are off when nothing is given. Everything else as it comes:
+               server https://zec.rocks:443, 127.0.0.1:9067, from NU7 (block 3,543,405), full-block check on, peers from the seeders
+  the app      Zkool v6.42.0, the unpacked AppImage of its release (SHA-256 begins fb2fa899), on a hidden screen. An empty
+               wallet restored from twelve words, last synced at 3,728,318, so its first sync is about 11,000 blocks. Only the
+               server's address was set: first in the app, then for this port in a copy of its database
+  the machine  the one of the runs before, with other programs on it that are not touched
+
+WHAT THE SOURCES SAY
+zwitness (1d2a459). A search for peers begins with a round that finds fewer than 8 connected, or when a full-block check finds nobody. It tries
+at most 48 addresses at once, IPv4 only, one search at a time, and none of them again within 130 s. 8 is what it aims at, not a promise.
+After every start it gives the wallet no newest block until it has caught up; the app then gets "unavailable". /health may already name the
+height checked so far, which can be lower than before the restart.
+
+The app. What is said here is read in the source with the tag v6.42.0. That the released AppImage was built from exactly that source is not
+proven. Its log fits it, in the places that were looked at.
+- "sync_interval" is 30 when nothing is stored. The app stored that 30 itself when its settings were saved. Nobody chose it.
+- It asks for the newest height every 10 s and acts only when the height has changed, or when it has just been opened. An enabled
+  account is synced when that height is at least 30 above the account's own, which is the lowest of its pools.
+- 30 is a number of blocks, not a time. Blocks come every 25 s on average, unevenly: in the day's run the longest wait for a new one, apart
+  from our own cuts, was 251 s. So the time between two syncs is not fixed, and no limit below says anything about it.
+- The sync goes to the height the app was told. So a wallet up to 30 blocks below that height is waiting, not failing.
+- One sync runs at a time. If an automatic one fails, the log says "Auto sync interrupted", the screen says it will retry at the next
+  schedule, and nothing more happens before the next new height. Only a sync begun by hand is repeated on its own. What was synced stays.
+- The app gives up a request after 60 s without data.
+- Its log has no numbers for syncs. An end belongs to the last begin before it, because only one runs at a time.
+
+WHEN WHAT HAPPENS
+  start          no data directory; zwitness and the app start at the same moment
+  T0             /health says "working" and the app has completed its first sync
+  T0 +  4 h      zwitness: SIGTERM, started again 15 s after it ended
+  T0 +  8 h      the app: closed, opened again after 15 s
+  T0 + 12 h      the end. What is under way then is listed and not counted as completed. The app is closed on purpose
+
+WHAT HAS TO HOLD
+All times are budgets. They were chosen; nothing in the sources promises them.
+
+  first start          "working" within 900 s; then a completed sync within 600 s
+                       two trials: 139 and 158 s, then 31 s both times. 900 s leaves room for five searches, 130 s apart. 600 s: a try
+                       that fails after 60 s, up to 251 s until the next block, a second try
+  restart of zwitness  "working" within 600 s, with at least the height it served before
+                       runs before: 48 to 80 s, trials: 47 and 91 s. The rest is for searches that find nobody
+  restart of the app   the wallet still has what it had, and completes a sync afterwards
+  a due sync           30 blocks behind: a sync begins within 60 s. The app looks every 10 s; the rest is room for a slow answer. Counted
+                       from the restart if one of the two programs was not there
+  a begun sync         completes within 120 s, twice the time after which the app itself gives up a silent request. Rehearsal: 1 to 3 s
+  a broken-off sync    a completed one follows within 600 s: up to 251 s until the next block, 10 s until the app looks, 60 s if it
+                       fails again, and the same once more. Each one is listed, also when it was made good
+  a completed sync     leaves the wallet at the height served when it began, or above
+  peers                outside the starts, never without a usable one for more than 300 s. How many there are is reported, not judged
+  otherwise            outside the starts, never without "working" for more than 300 s, and a served height at every look
+  heights              neither goes back, except for the height in /health while "starting"; the wallet is never above the served one
+  resources            each life of zwitness by itself, after its first hour and at its end: at most 10 files and 5 threads more.
+                       Memory is reported
+  the comparisons      see below
+
+NO ANSWER, which is no success
+- a hole in the records: looks more than 10 s apart, samples or probes more than 90 s; a log that is missing, empty, cut or replaced
+- a sync whose end is not known, or a count by the observer that differs from the one made again from the whole logs
+- fewer than 40 completed syncs. 12 hours are about 1,730 blocks, so about 57 are expected
+- a limit passed while zec.rocks itself was away. It is asked past zwitness every 30 s; two lost answers in a row count as away. Then zwitness cannot be
+  judged, but the time the wallet stood still is listed all the same. Trouble with peers is not excused: nobody can tell from here
+  whether the network or zwitness caused it
+- a comparison that broke, or a file below that changed during the run
+
+THE COMPARISONS come after the 12 hours and are not part of them. Two wallets that sync every 30 blocks may never stand at the same height. So the
+app is closed, its wallet and logs are kept as they are, with hashes, and a copy of the wallet gets autosync 1. It is compared with a wallet
+with the same words that syncs directly with zec.rocks, and two zcash-devtool wallets are compared as in the runs before. The syncs of this
+phase are not in any count above.
+
+THE TOOLS
+  syncs.py     what became of each sync: completed, broken off, not run, closed on purpose, under way, unknown. On the logs of the two runs
+               before it finds 2,507 begun and 3 broken off, and 249 and 1. The old observer had said 0. 27 made-up logs, each also cut
+               into pieces at random places 40 times (colours, half lines, readings that bring nothing, an end without a begin, two
+               begins), and 6 cases of a file that grows, is replaced, cut or gone
+  observe.py   a look every second: the wallet first, then /health, then the system's list of zwitness's connections. Peers are
+               written down under a hash with a salt that is not kept
+  probe.py     GetLatestBlock from zec.rocks, past zwitness
+  judge.py     68 made-up runs, 8 good ones and 60 with one fault each: every one gave the code and the reason written beside it
+  go.sh        the run, the comparisons, the judge. 12 ways in which a part breaks: 0 comes only from a whole good run
+
+THE REHEARSAL, 2027-01-01, 20:24 to 21:20 UTC: 50 minutes after T0 with the same events earlier, then the comparisons. It is no part of the result.
+It passed: run, comparisons and judge ended with 0. Nothing was fixed by hash for it, and the limits were not all final.
+- The first sync and three more in the app's own rhythm were begun and completed, each of the three in 1 to 3 s. None was broken off, so that
+  part has been tried only on old and made-up logs. Nor was a sync under way when the app was closed or the time was over.
+- The wallet was at most 30 blocks behind the served height, and at most 10 s long as many as 30.
+- The first usable peer came 3 s after the start, 8 of them after 232 s. In the short trial before it there were never more than 6.
+- zwitness said "error" twice for 16 s, because its server did not answer. One of 107 probes past zwitness got no answer either.
+- The pictures of the screen show no height. They only show that the app is open.
+
+What the trial of 5 minutes and the rehearsal changed, all before the files below were fixed:
+- The draft said that the served height does not go back across a restart either. /health did name a lower one for 8 and 22 s while it said
+  "starting": 3,684,999, the end of the last finished part of the chain. It had done so at the three restarts of the day's run too. By the source the
+  app is told no newest block in that time. So it is reported and not judged, and a new rule was added: with "working" the height
+  has to be at least the one served before.
+- The budget for the first start went from 60 minutes to 15, and the one for a begun sync from 300 to 120 s. None was made longer.
+- A run that breaks before it has a folder now ends with "no answer" too; before, go.sh ended with 1.
+
+FIXED BY HASH
+run.py checks them before it begins, go.sh again at the end: 42 files, in frozen.txt with SHA-256
+29db6ad25152a123730aebeaf7565de57b5f939c8d2b3a66cb4c30ba1632f806. They are the program, this plan's times and limits (full.json,
+c265cf2c3588eeca963b2b3b5993744413abb1687596dda86456b0585a51a3eb), every script above, both wallets it begins with, the app and its
+libraries, zcash-devtool, Python and ss. They stay on the machine of the run, because some hold paths and wallet data. The scripts:
+  run.py      eca010ffd993a0d8e8f3aaa558884b0a746d2b1150e28fe260e24822e0cd6511
+  observe.py  b724dce57afef11cc652dd2200b66f711d7f3515b9abeccc86fa5ec7419b62b7
+  syncs.py    06d8596ba49c10859c3cdefff21ffc22fa44380488ab9dc33633833270519f9a
+  probe.py    c50495baddb1f4857cf6dcf43115aed9eed0a2cd13e6f43557566af843a8a712
+  judge.py    609b4fbc37e792a49f2b34e1612f7a12b61d952032940d6625be581ca600cfa0
+  final.sh    c46b1e9e0935ca772b1a5b5e141b387295eb3fbd499a2acdc94fa37393b6dd24
+  go.sh       147431bdfcce29fb296010be2deb6995cfe0f93b6551938ad337d0a9d981cce3
+Commands, in the folder of the tools:
+  python3 -I plan.py full > full.json     python3 -I syncs_test.py     python3 -I judge_test.py     python3 -I go_test.py
+  ./freeze.sh     ./go.sh day1 full.json
+
+STOPPING EARLY: free disk below 10 GB, memory of zwitness above 3 GiB, 512 files, 256 threads, 2 GB written, a program that ends by itself, or an
+observer that is silent for 60 s. Only the run's own programs are ended, by process id. Needed on disk: about 0.9 GB with the comparisons (the
+rehearsal: 0.64 GB); 2 GB are asked for above the reserve. Free before the start: 16.7 GB.
+
+NOT PART OF IT: silent, slow or wrong peers made by us, a silent server, funds, notes, another app, changes to zwitness. A pass would say that
+this worked once, for 12 hours, on one machine, with an empty wallet.
+
+
+RESULTS, 2027-01-02
+The run went to its end and passed the plan. The plan above is unchanged. Parts A to D are kept apart: the verdict, the extra look at every
+sync, what was seen besides, and the tools.
+
+A. THE LIMITS FIXED BEFORE THE RUN: PASSED
+  times, UTC   zwitness started 2027-01-01 21:23:35, T0 21:27:57, the end 2027-01-02 09:27:58: 43,201 s after T0, 43,200 planned
+  exits        run.py 0, final.sh 0 (Zkool 0, zcash-devtool 0), judge.py 0
+  fixed        42 of 42 files the same before and after
+  records      looks at most 4.0 s apart, samples 31.0 s, probes 30.2 s
+
+  first start          "working" after 242 s (budget 900). First usable peer after 3 s, 8 after 32 s
+  first sync           completed 20 s after "working" (600), 19 s long, about 11,000 blocks
+  restart of zwitness  T0 + 4.00 h. Stopped in 0.6 s, started 15 s later, "working" after 108 s (600), at 3,739,994; before it served
+                       3,739,990. No usable peer for the first 49 s
+  restart of the app   T0 + 8.00 h. Opened again after 19 s with the height it had, 3,740,562; the next sync came 8 minutes after the restart
+  due syncs            56 times 30 or more blocks behind, at most 12 s long (60). Never more than 32 behind
+  begun syncs          none over 120 s, none broken off
+  peers                outside the starts never without a usable one (300 s). 8 usable in 99.7 % of all looks after T0. 31 connections to 24 addresses
+  without "working"    85 times outside the starts, 531 s in all, the longest 40 s (300)
+  heights              wallet 3,728,318 to 3,741,139, served 3,739,411 to 3,741,166, neither went back; the wallet never above the served one
+  files, threads       17 and 27 in both lives, one hour after the start and at the end
+  memory               1,162 to 1,169 MiB before the restart, 1,233 to 1,240 after it, from one hour after each start to the end of each life.
+                       It rose a little all the time. Twelve hours cannot show whether that ends
+  on disk              554 MB for the run, 528 of them zwitness's data
+
+The comparisons, made afterwards, are not in any count here. The wallet and the logs of the run were unchanged by them.
+1. Zkool, exit 0. The copy of the wallet with autosync 1 and the wallet that syncs directly, both at 3,741,167, block
+   00000000003c67feb26a62de1c0b82868a79b9e995290b03e28428b0b9567bc9. Accounts, addresses and heights are equal, and the one header that both
+   files have. Settings differ, as the plan allows. No notes, so nothing is said about balances, notes or history.
+2. zcash-devtool, exit 0. Both wallets at 3,741,168. 197,764 block rows, none differs in any column; 557 checkpoints in both for each
+   pool, none moved; the three roots present and equal at 3,543,696 and 3,741,168.
+
+B. EVERY SYNC BY ITSELF, AND A GAP IN THE JUDGE
+A review (Codex) found during the run that judge.py does not hold the 120 s against every begun sync, although the plan says "a begun sync
+completes within 120 s". It does so for completed ones after the first, and for one under way at the end. For a sync that was broken off, not
+run, or ended by a planned closing it only prints how long it took. In a made-up run a sync that was broken off after 150 s, with a completed
+one soon after it, got PASSED. The judge was not changed, and neither was the plan. Instead a second tool, durations.py, was written while the
+run was going on. It lists every sync with begin, end, length and kind.
+
+  kind                              number   length            held against the 120 s by judge.py
+  the first completed                    1   19.0 s            no, it has a limit of its own
+  completed later                       57   0.0 to 2.9 s      yes
+  broken off                             0                     no
+  not run, by the app's words            0                     no
+  ended by a planned closing             0                     no
+  under way at the end                   0                     yes
+  end not known                          0                     would be "no answer"
+
+So the gap did not touch this result: nothing fell into the kinds that the judge leaves out, and no sync was longer than 120 s. The gap
+is still there, and a later run needs a judge without it. Lengths are to about 1 s, because the app's log is read once a second.
+
+C. WHAT WAS SEEN BESIDES
+The rhythm. Between the begins of two later syncs lay 6.7 to 18.9 minutes, the median 12.1. The wallet was 27 to 32 blocks behind just before one
+began. In 99.2 % of the looks it was fewer than 30 behind, which is the app's ordinary waiting. No sync stalled or broke off, and no
+due one was more than 12 s late. So there was no standstill that somebody at the app would have noticed.
+
+The server. 16 times zwitness said "error" after a failed round (upstream_unavailable), 255 s in all. In the other 276 s it was "lagging": what it
+served was behind the headers of its peers. Past zwitness, 5 of 1,450 probes got no answer, never two in a row; at two of these times zwitness said
+"error" too. The judge saw no outage by the plan's rule. None of it reached the wallet as a late or broken-off sync.
+
+After the restart of zwitness. Seen in /health: nothing served for 98 s, then for 10 s the height 3,684,999, which is lower than before, then
+"working". Seen in the app's log over the two starts: "zwitness has no verified blocks yet" and "zwitness is still catching up". Read in the source,
+not seen: that the app is told no newest block at all in that time. The wallet was 4 blocks behind at the restart, so no sync fell due
+while zwitness was away. What the app does when one does, this run does not show.
+
+The mempool. The app asked for it again and again and was refused 17,126 times, about once in 2.5 s, because zwitness does not support that
+call. This fills the app's log (4.1 MB in all) and had no effect on the syncs that could be seen.
+
+D. THE RECORDS, AND A CHANGE ON THE MACHINE
+On 2027-01-01 from 22:44:25 to 22:46:49 UTC (T0 + 1.27 to 1.31 h) 24 old build folders were deleted with the owner's consent. Free disk went
+from 12.8 to 76.9 GB. None was used by the run. The looks went on without a gap, no sync was under way, and zwitness was "lagging" twice for
+1 s, as at other times. Later other programs on the machine used part of that space again; 41 GB were free at the end.
+One picture of the screen failed, at the restart of the app, when it was just opening. Pictures are not judged.
+
+The fixed judge was run again on a read-only copy of the records: exit 0 and the same words. durations.py and report.py give
+the numbers of B and C; they come from the same hand as the other tools. No outside review of the finished records has been made.
+
+Not in this repository, because the logs name the trial wallet's address. On the machine of the run, in ~/research:
+  zwitness-default/runs/day1/                  the original records
+  zwitness-default-eval/day1/records/          a fixed copy of 28 files, no wallet file among them
+  zwitness-default-eval/day1/records.sha256    their hashes      7bd410fd7c0baa53202747a9cd2fabee6d8ad655c6ab8e2bec9d2c4868633d09
+  zwitness-default-eval/day1/originals.sha256  of 59 originals, wallet files among them, by hash only
+                                                                 845173f0c60ece118f6b593a1b06d89f48426f990c895d275bb66bb13c2af40f
+  zwitness-default-eval/durations.py                             3062bdbe7f072223ff038dff00829cd92d1618493eba93ff5c07d676084a1989
+  zwitness-default-eval/report.py                                79f738d883f0a17a9377cac874ac2869d06a71be7746b3aebc5287c1b7232e21
+
+THE RUNS SO FAR, TOGETHER
+All with Zkool v6.42.0, an empty wallet, one machine and one server, zec.rocks.
+
+  file                what it supports                                   what it does not
+  PILOT.txt           the unchanged app syncs through zwitness           longer use, funds, tu1 addresses
+  PILOT-DAY.txt       it comes back by itself from three cuts and        the app's own rhythm (autosync was 1),
+                      three restarts within 24 hours                     zwitness's own search for peers (a relay)
+  PILOT-SILENT.txt    it gives up peers that do not answer, says so,     a wallet that goes on meanwhile: it stood
+                      and comes back when others can be reached          still for 933 s. Slow or wrong peers
+  this one            it finds and keeps peers by itself for 12 hours,   trouble made on purpose, a sync that falls
+                      and the wallet follows in its own rhythm of 30     due while zwitness is starting
+
+Open in all of them: a wallet with notes. Receiving, spending, balances and note trees with shielded notes have not been tried once. That is
+the largest gap. Smaller ones: a silent server, peers that answer slowly or wrongly, another app.
