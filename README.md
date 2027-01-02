@@ -126,6 +126,10 @@ some wallets round it down, see [SCOPE.txt](SCOPE.txt).
   wallet stood still, 2 blocks below the height it was told. A relay looked for the peers in both runs,
   more kindly than zwitness does by itself. Peers that answer slowly or wrongly, and a silent
   server, were not tried.
+- **Twelve hours as it comes.** In one run with the same app and an empty wallet, zwitness looked for its
+  peers itself and the app kept its own rhythm of a sync every 30 blocks. All 58 syncs completed, and
+  both programs were restarted once ([PILOT-DEFAULT.txt](PILOT-DEFAULT.txt)). Nothing was cut or silenced on
+  purpose, and no sync fell due while zwitness was starting.
 
 See [SCOPE.txt](SCOPE.txt) and [LIMITS.txt](LIMITS.txt) for the full picture.
 
@@ -203,7 +207,7 @@ An arrow means "depends on". `tools/` holds scripts that compare two test wallet
 | [PILOT.txt](PILOT.txt) | first trial with a wallet app, and the steps still open |
 | [PILOT-DAY.txt](PILOT-DAY.txt) | 24 hours with one wallet app and no funds: the plan, made before, and the results |
 | [PILOT-SILENT.txt](PILOT-SILENT.txt) | peers that stay connected and do not answer: the plan, fixed before the run, and the results |
-| [PILOT-DEFAULT.txt](PILOT-DEFAULT.txt) | 12 hours with nothing set but the address: the plan, fixed before the run; no results yet |
+| [PILOT-DEFAULT.txt](PILOT-DEFAULT.txt) | 12 hours with nothing set but the address: the plan, fixed before the run, and the results |
 | [PRIOR-WORK.txt](PRIOR-WORK.txt) | related projects and how this one differs |
 | [THIRD-PARTY.txt](THIRD-PARTY.txt) | third-party material and test data |
 | [MANIFEST.sha256](MANIFEST.sha256) | SHA-256 of every other file |
