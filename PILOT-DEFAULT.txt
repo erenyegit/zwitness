@@ -211,9 +211,9 @@ The mempool. The app asked for it again and again and was refused 17,126 times, 
 call. This fills the app's log (4.1 MB in all) and had no effect on the syncs that could be seen.
 
 D. THE RECORDS, AND A CHANGE ON THE MACHINE
-On 2027-01-01 from 22:44:25 to 22:46:49 UTC (T0 + 1.27 to 1.31 h) 24 old build folders were deleted with the owner's
-consent. Free disk went from 12.8 to 76.9 GB. None was used by the run. The looks went on without a gap, no sync was under way, and zwitness was "lagging" twice for 1 s, as at
-other times. Later other programs on the machine used part of that space again; 41 GB were free at the end.
+On 2027-01-01 from 22:44:25 to 22:46:49 UTC (T0 + 1.27 to 1.31 h) 24 old build folders were deleted with the owner's consent. Free disk went
+from 12.8 to 76.9 GB. None was used by the run. The looks went on without a gap, no sync was under way, and zwitness was "lagging" twice for
+1 s, as at other times. Later other programs on the machine used part of that space again; 41 GB were free at the end.
 One picture of the screen failed, at the restart of the app, when it was just opening. Pictures are not judged.
 
 The fixed judge was run again on a read-only copy of the records: exit 0 and the same words. durations.py and report.py give
